@@ -1,5 +1,23 @@
 # PS/2 Adventures
 
+```text
+     .--------------------------------------.
+    / .------------------------------------. \       ____  ____    ______
+   |  | Current Directory ---> C:\ASSIST2  |  |     |  _ \/ ___|  / /___ \
+   |  | C>MON25 /R                         |  |     | |_) \___ \ / /  __) |
+   |  | MON25 1.0 resident on COM1.        |  |     |  __/ ___) / /  / __/
+   |  |                                    |  |     |_|   |____/_/  |_____|
+   |  | C>_                                |  |      M O D E L  2 5  *  M C P
+   |  '------------------------------------'  |
+   |  [IBM]    [=== 3.5" ===]   [:: 20MB ::]  |   COM1   .-------------------.
+   |                    [==]     o hdd   [I]  |<========>|  ps2-mcp / CLI    |
+    \________________________________________/  115,200  |  macOS <-> 8086   |
+            \________________________/           8-N-1   '-------------------'
+     .--------------------------------------.
+    / [Esc] [][][][][][][][][][][][] [Enter] \
+   '------------------------------------------'
+```
+
 Serial monitor (`MON25`), host link library (`ps2-link`), CLI (`ps2-mon`), and MCP server (`ps2-mcp`) for operating a physical **IBM PS/2 Model 25 (8525-004)**—or an **86Box** replica—from macOS over RS-232 (`COM1`).
 
 ## Quick Start (Emulator)
@@ -23,7 +41,7 @@ make emu-stop
 | Path | Purpose |
 |---|---|
 | `src/mon25.asm` | Resident 8086 serial monitor (`MON25.COM`, 2.4 KB on disk / 8.0 KB TSR) |
-| `src/demos/` | Real-mode 8086 demos (`plasma.asm`: Mode `13h` palette-cycled plasma) |
+| `src/demos/` | Real-mode 8086 demos (`banner.asm`: 16-color CP437 splash & live sysinfo; `plasma.asm`: Mode `13h` plasma) |
 | `src/hello.asm`, `boot.asm`, `backup25.asm`, `lpt_*.asm` | Standalone test payloads, bare-metal floppy harness, legacy backup & `LPT1` bit-bang loaders |
 | `uplink/ps2-link/` | Rust protocol client, CP437/PNG screen decoder, 8086 scratch helpers, mock monitor, and `ps2-mon` CLI |
 | `uplink/ps2-mcp/` | Stdio JSON-RPC MCP server exposing 18 tools with system-file & raw-disk safety gates |

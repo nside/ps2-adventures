@@ -55,7 +55,7 @@ mon25: $(MON25_COM)
 $(BUILD_DIR)/%.com: src/demos/%.asm | $(BUILD_DIR)
 	$(NASM) -f bin $< -o $@
 
-demos: $(BUILD_DIR)/plasma.com
+demos: $(BUILD_DIR)/plasma.com $(BUILD_DIR)/banner.com
 
 # One cargo workspace builds ps2-uplink, ps2-mon and ps2-mcp together
 $(UPLINK_BIN) $(MCP_BIN) $(MON_BIN): $(UPLINK_SRC)
@@ -93,9 +93,11 @@ $(HDD_IMG): scripts/build_hdd.py $(HELLO_COM)
 hdd: $(HDD_IMG)
 
 # Copy compiled .COM binaries directly into C:\ASSIST2 on the 20MB PC-DOS 3.30 HDD
-sync-hdd: $(HDD_IMG) $(HELLO_COM) $(BACKUP_COM) $(MON25_COM)
+sync-hdd: $(HDD_IMG) $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) demos
 	$(MCOPY) -o -i "$(HDD_PART)" $(HELLO_COM) ::/ASSIST2/HELLO.COM
 	$(MCOPY) -o -i "$(HDD_PART)" $(BACKUP_COM) ::/ASSIST2/BACKUP25.COM
+	$(MCOPY) -o -i "$(HDD_PART)" $(BUILD_DIR)/banner.com ::/ASSIST2/BANNER.COM
+	$(MCOPY) -o -i "$(HDD_PART)" $(BUILD_DIR)/plasma.com ::/ASSIST2/PLASMA.COM
 	$(MCOPY) -o -i "$(HDD_PART)" $(MON25_COM) ::/MON25.COM
 
 # Boot the 20MB IBM PC-DOS 3.30 Hard Drive (matching physical PS/2 Model 25)
