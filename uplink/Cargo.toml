@@ -1,0 +1,12 @@
+[package]
+name = "ps2-uplink"
+version = "0.1.0"
+edition = "2021"
+description = "IBM PS/2 Model 25 (8525-004) Serial Bootstrapper & ROM/HDD Backup Utility"
+
+[dependencies]
+serialport = "4.7"
+
+[workspace]
+members = [".", "ps2-link", "ps2-mcp"]
+default-members = [".", "ps2-link", "ps2-mcp"]

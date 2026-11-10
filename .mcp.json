@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ps2": {
+      "command": "uplink/target/release/ps2-mcp",
+      "args": ["--target", "emulator"]
+    }
+  }
+}
