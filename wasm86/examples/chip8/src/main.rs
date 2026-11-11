@@ -210,15 +210,27 @@ fn main() {
     fill_rect(0, TOP, video::WIDTH, FRAME_HEIGHT * SCALE, BG);
 
     let started = bios::ticks();
-    let frames = run(&mut chip, &rom, opts.speed);
+    let stats = run(&mut chip, &rom, opts.speed);
     let secs10 = (bios::ticks().wrapping_sub(started) * 100 / bios::TICKS_PER_10_SECONDS).max(1);
     video::enter_text_mode();
-    println!("CHIP8: {} display updates in {}.{} s", frames, secs10 / 10, secs10 % 10);
+    println!(
+        "CHIP8: {} instructions ({}/s), {} display updates in {}.{} s",
+        stats.instructions,
+        stats.instructions * 10 / secs10,
+        stats.updates,
+        secs10 / 10,
+        secs10 % 10
+    );
 }
 
-/// Runs until Esc, returning the number of display updates.
+struct Stats {
+    instructions: u32,
+    updates: u32,
+}
+
+/// Runs until Esc.
 #[inline(never)]
-fn run(chip: &mut Chip8, rom: &[u8], speed: u32) -> u32 {
+fn run(chip: &mut Chip8, rom: &[u8], speed: u32) -> Stats {
     let clock = FineClock::start();
     let mut shown = vec![false; FRAME_WIDTH * FRAME_HEIGHT];
     let mut last_scan = 0u8;
@@ -229,6 +241,7 @@ fn run(chip: &mut Chip8, rom: &[u8], speed: u32) -> u32 {
     let mut dirty = Dirty::ALL;
     let mut tapped: Option<(Key, u32)> = None;
     let mut frames = 0u32;
+    let mut instructions = 0u32;
     let mut until_full_check = 0;
 
     loop {
@@ -272,6 +285,7 @@ fn run(chip: &mut Chip8, rom: &[u8], speed: u32) -> u32 {
         let due = (owed / 1_000_000) as u32;
         owed %= 1_000_000;
         step(chip, rom, due, &mut dirty);
+        instructions = instructions.wrapping_add(due);
         if let Some((k, left)) = tapped {
             let left = left.saturating_sub(due);
             tapped = Some((k, left));
@@ -314,5 +328,5 @@ fn run(chip: &mut Chip8, rom: &[u8], speed: u32) -> u32 {
     }
 
     speaker::off();
-    frames
+    Stats { instructions, updates: frames }
 }

@@ -103,6 +103,9 @@ fn parse(line: &str) -> Option<Line<'_>> {
 /// A straight-line instruction that only touches its operands (and flags).
 /// Returns `(destination, sources)`.
 fn simple<'a>(l: &Line<'a>) -> Option<(&'a str, Vec<&'a str>)> {
+    if l.args.iter().any(|a| mentions_reg(a, "sp")) {
+        return None;
+    }
     match (l.op, l.args.as_slice()) {
         ("mov", [d, s]) => Some((d, vec![*s, *d])),
         ("add" | "adc" | "sub" | "sbb" | "and" | "or" | "xor", [d, s]) => Some((d, vec![*d, *s])),
@@ -780,6 +783,8 @@ mod tests {
         assert_eq!(norm(&optimize(blocked)), norm(blocked));
         let label = "    push ax\n.L1:\n    pop  bx\n";
         assert_eq!(norm(&optimize(label)), norm(label));
+        let dropped = "    push ax\n    add  sp, 2\n    pop  bx\n";
+        assert_eq!(norm(&optimize(dropped)), norm(dropped));
     }
 
     #[test]

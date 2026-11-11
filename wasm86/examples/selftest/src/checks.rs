@@ -37,6 +37,13 @@ fn values32() -> [u32; 20] {
     out
 }
 
+#[inline(never)]
+fn parse_u32(s: &[u8]) -> Option<u32> {
+    s.iter().try_fold(0u32, |n, &c| {
+        c.is_ascii_digit().then(|| n.saturating_mul(10).wrapping_add((c - b'0') as u32))
+    })
+}
+
 pub fn run(mut line: impl FnMut(&str, u64)) {
     let v = values32();
     let mut h = Fnv(0xCBF2_9CE4_8422_2325);
@@ -93,6 +100,24 @@ pub fn run(mut line: impl FnMut(&str, u64)) {
         }
     }
     line("i32 compare", h.0);
+
+    // Saturating ops lower to 64-bit products and `select`, whose operand
+    // stack traffic once confused the peephole pass.
+    let mut h = Fnv(0xCBF2_9CE4_8422_2325);
+    for &a in &v {
+        for &b in &v {
+            let (a, b) = (black_box(a), black_box(b));
+            h.add(a.saturating_mul(b) as u64);
+            h.add(a.saturating_add(b) as u64);
+            h.add(a.saturating_sub(b) as u64);
+            h.add((a as i32).saturating_mul(b as i32) as u32 as u64);
+            h.add(a.saturating_mul(10).saturating_add(b & 0xF) as u64);
+        }
+    }
+    for s in [&b"7"[..], b"70", b"69", b"700", b"4294967295", b"99999999999", b"1x"] {
+        h.add(parse_u32(black_box(s)).map_or(u64::MAX, u64::from));
+    }
+    line("i32 saturating", h.0);
 
     let mut h = Fnv(0xCBF2_9CE4_8422_2325);
     for &a in &v {
