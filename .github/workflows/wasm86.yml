@@ -1,0 +1,57 @@
+name: wasm86
+
+on:
+  push:
+    paths: ["wasm86/**", ".github/workflows/wasm86.yml"]
+  pull_request:
+    paths: ["wasm86/**", ".github/workflows/wasm86.yml"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: wasm86
+
+jobs:
+  check:
+    name: Lint, test, emulated selftest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            wasm86
+            wasm86/examples
+      - name: Install NASM and Unicorn
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+          python3 -m pip install --user unicorn
+      - run: make lint
+      - run: make test
+      - run: make selftest UNICORN_PY=python3
+      - run: make examples
+      - uses: actions/upload-artifact@v4
+        with:
+          name: examples
+          path: wasm86/target/dos/*.com
+
+  msrv:
+    name: Minimum supported Rust (1.84)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.84
+        with:
+          targets: wasm32v1-none
+      - run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo test

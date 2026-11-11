@@ -1,0 +1,15 @@
+[package]
+name = "wasm86-sdk"
+description = "#![no_std] runtime for Rust programs compiled to 8086 DOS .COM files by wasm86"
+readme = "README.md"
+documentation = "https://docs.rs/wasm86-sdk"
+categories = ["no-std", "embedded", "hardware-support"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+
+[lints]
+workspace = true

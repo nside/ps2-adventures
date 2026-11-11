@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["hello", "sysinfo", "fire", "selftest"]
+
+[workspace.dependencies]
+wasm86-sdk = { path = "../sdk" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

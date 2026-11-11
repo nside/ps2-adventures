@@ -1,7 +1,0 @@
-[package]
-name = "fire"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-wasm86-sdk = { path = "../../wasm86-sdk" }

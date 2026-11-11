@@ -1,0 +1,371 @@
+//! Compile `#![no_std]` Rust to Intel 8086 DOS `.COM` executables.
+//!
+//! The pipeline has three stages:
+//!
+//! 1. `rustc` builds the program for `wasm32v1-none` with a single 64 KB page
+//!    of linear memory ([`build_rs_file`], [`build_cargo_bin`]).
+//! 2. [`translate`] turns the WebAssembly module into 8086 NASM source.
+//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM` image.
+//!
+//! The generated program runs on any 8086-compatible PC under DOS 2.0 or later.
+//! It may import only the host functions in the [`IMPORT_MODULE`] module, which
+//! the `wasm86-sdk` crate wraps.
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! let tools = wasm86::Toolchain::detect();
+//! let (_, wasm) = wasm86::build_cargo_bin(Path::new("hello/Cargo.toml"), None, &tools)?;
+//! let asm = wasm86::translate(&wasm, &wasm86::Options::default())?;
+//! let size = wasm86::assemble(&asm, Path::new("HELLO.COM"), &tools)?;
+//! println!("{size} bytes");
+//! # Ok::<(), wasm86::Error>(())
+//! ```
+
+mod codegen;
+mod peephole;
+mod runtime;
+mod wasm;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The WebAssembly import module whose functions the runtime implements.
+pub const IMPORT_MODULE: &str = "wasm86";
+
+/// The `rustc` target programs must be built for.
+pub const TARGET: &str = "wasm32v1-none";
+
+/// Largest `.COM` image DOS will load (64 KB minus the PSP and a small stack).
+pub const MAX_COM_SIZE: usize = 0xFE00;
+
+/// `rustc -C` flags every program must be built with: bulk-memory for
+/// `memcpy`/`memset`, a 16 KB shadow stack, and exactly one 64 KB memory page.
+pub const RUSTC_CODEGEN_FLAGS: &[&str] = &[
+    "target-feature=+bulk-memory",
+    "link-arg=-zstack-size=16384",
+    "link-arg=--initial-memory=65536",
+    "link-arg=--max-memory=65536",
+];
+
+/// Errors produced while building, translating, or assembling a program.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Reading or writing a file failed.
+    Io {
+        /// The file or directory involved.
+        path: PathBuf,
+        /// The underlying error.
+        source: std::io::Error,
+    },
+    /// An external tool could not be started.
+    ToolNotFound {
+        /// The command that was run.
+        tool: PathBuf,
+        /// The underlying error.
+        source: std::io::Error,
+    },
+    /// An external tool ran and failed.
+    ToolFailed {
+        /// Short tool name (`rustc`, `cargo`, `nasm`).
+        tool: &'static str,
+        /// The tool's diagnostics.
+        stderr: String,
+    },
+    /// The Rust toolchain has no standard library for [`TARGET`].
+    MissingTarget,
+    /// Cargo built successfully but no matching `.wasm` binary was produced.
+    ArtifactNotFound(String),
+    /// The WebAssembly module uses something the 8086 backend cannot express.
+    Translate(String),
+    /// The assembled image exceeds [`MAX_COM_SIZE`].
+    TooLarge {
+        /// Size of the assembled image in bytes.
+        size: usize,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Error::ToolNotFound { tool, source } => {
+                write!(f, "cannot run `{}`: {source}", tool.display())
+            }
+            Error::ToolFailed { tool, stderr } => write!(f, "{tool} failed:\n{stderr}"),
+            Error::MissingTarget => write!(
+                f,
+                "the Rust toolchain lacks the {TARGET} target; install it with `rustup target add {TARGET}`"
+            ),
+            Error::ArtifactNotFound(msg) => f.write_str(msg),
+            Error::Translate(msg) => f.write_str(msg),
+            Error::TooLarge { size } => {
+                write!(f, ".COM image is {size} bytes; DOS loads at most {MAX_COM_SIZE} bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io { source, .. } | Error::ToolNotFound { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Code generation options.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Options {
+    /// Run the peephole optimizer over each function (default `true`).
+    /// Turning it off helps bisect a suspected miscompile.
+    pub peephole: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { peephole: true }
+    }
+}
+
+/// Paths to the external tools the pipeline runs.
+#[derive(Clone, Debug)]
+pub struct Toolchain {
+    /// The `nasm` assembler.
+    pub nasm: PathBuf,
+    /// The `cargo` build tool.
+    pub cargo: PathBuf,
+    /// The `rustc` compiler.
+    pub rustc: PathBuf,
+}
+
+impl Toolchain {
+    /// Finds the tools from the `NASM`, `CARGO` and `RUSTC` environment
+    /// variables, then common install locations, then `PATH`.
+    pub fn detect() -> Self {
+        let home_cargo_bin = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo/bin"));
+        let pick = |var: &str, name: &str, extra: &[PathBuf]| -> PathBuf {
+            if let Some(p) = std::env::var_os(var) {
+                return PathBuf::from(p);
+            }
+            extra.iter().find(|p| p.is_file()).cloned().unwrap_or_else(|| PathBuf::from(name))
+        };
+        let in_home = |name: &str| home_cargo_bin.iter().map(|d| d.join(name)).collect::<Vec<_>>();
+        Toolchain {
+            nasm: pick(
+                "NASM",
+                "nasm",
+                &["/opt/homebrew/bin/nasm", "/usr/local/bin/nasm", "/usr/bin/nasm"].map(PathBuf::from),
+            ),
+            cargo: pick("CARGO", "cargo", &in_home("cargo")),
+            rustc: pick("RUSTC", "rustc", &in_home("rustc")),
+        }
+    }
+}
+
+/// Translates a `wasm32v1-none` module into 8086 NASM source for a `.COM` file.
+pub fn translate(wasm_bytes: &[u8], options: &Options) -> Result<String, Error> {
+    let module = wasm::parse(wasm_bytes).map_err(Error::Translate)?;
+    codegen::translate(&module, options.peephole).map_err(Error::Translate)
+}
+
+/// Assembles NASM source into a flat `.COM` file at `out_com`, returning its size.
+pub fn assemble(asm_source: &str, out_com: &Path, tools: &Toolchain) -> Result<usize, Error> {
+    let tmp = TempDir::new("asm")?;
+    let asm_path = tmp.path().join("out.asm");
+    write_file(&asm_path, asm_source.as_bytes())?;
+    create_parent(out_com)?;
+
+    let out =
+        run(Command::new(&tools.nasm).args(["-f", "bin", "-o"]).arg(out_com).arg(&asm_path), &tools.nasm)?;
+    if !out.status.success() {
+        return Err(tool_failed("nasm", &out));
+    }
+
+    let size = std::fs::metadata(out_com).map_err(|e| io_err(out_com, e))?.len() as usize;
+    if size > MAX_COM_SIZE {
+        let _ = std::fs::remove_file(out_com);
+        return Err(Error::TooLarge { size });
+    }
+    Ok(size)
+}
+
+/// Builds a single `#![no_std]` source file with `rustc` and returns the module.
+///
+/// `sdk_rlib` is passed as `--extern wasm86_sdk=...` so the file can
+/// `use wasm86_sdk`.
+pub fn build_rs_file(rs_path: &Path, sdk_rlib: Option<&Path>, tools: &Toolchain) -> Result<Vec<u8>, Error> {
+    let tmp = TempDir::new("rs")?;
+    let out_wasm = tmp.path().join("out.wasm");
+
+    let mut cmd = Command::new(&tools.rustc);
+    cmd.args(["--edition=2021", "--crate-type=bin", "--target", TARGET]);
+    for flag in ["opt-level=z", "lto=fat", "panic=abort", "codegen-units=1", "strip=symbols"]
+        .iter()
+        .chain(RUSTC_CODEGEN_FLAGS)
+    {
+        cmd.arg("-C").arg(flag);
+    }
+    if let Some(rlib) = sdk_rlib {
+        cmd.arg("--extern").arg(format!("wasm86_sdk={}", rlib.display()));
+    }
+    cmd.arg(rs_path).arg("-o").arg(&out_wasm);
+
+    let out = run(&mut cmd, &tools.rustc)?;
+    if !out.status.success() {
+        return Err(tool_failed("rustc", &out));
+    }
+    std::fs::read(&out_wasm).map_err(|e| io_err(&out_wasm, e))
+}
+
+/// Builds a Cargo binary in release mode for [`TARGET`] and returns the path
+/// and contents of the `.wasm` file.
+///
+/// `bin` selects the binary when the package has more than one. The required
+/// codegen flags are appended to any `RUSTFLAGS` already set.
+pub fn build_cargo_bin(
+    manifest: &Path,
+    bin: Option<&str>,
+    tools: &Toolchain,
+) -> Result<(PathBuf, Vec<u8>), Error> {
+    let mut cmd = Command::new(&tools.cargo);
+    cmd.args(["build", "--release", "--message-format=json-render-diagnostics", "--target", TARGET])
+        .arg("--manifest-path")
+        .arg(manifest);
+    if let Some(bin) = bin {
+        cmd.args(["--bin", bin]);
+    }
+    let flags = RUSTC_CODEGEN_FLAGS.iter().map(|f| format!("-C {f}")).collect::<Vec<_>>().join(" ");
+    let rustflags = match std::env::var("RUSTFLAGS") {
+        Ok(prev) if !prev.trim().is_empty() => format!("{prev} {flags}"),
+        _ => flags,
+    };
+    cmd.env("RUSTFLAGS", rustflags).env_remove("CARGO_ENCODED_RUSTFLAGS");
+
+    let out = run(&mut cmd, &tools.cargo)?;
+    if !out.status.success() {
+        return Err(tool_failed("cargo", &out));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let wasm_files: Vec<PathBuf> = stdout
+        .lines()
+        .filter(|l| l.contains(r#""reason":"compiler-artifact""#))
+        .filter_map(|l| json_string_field(l, "executable"))
+        .filter(|p| p.ends_with(".wasm"))
+        .map(PathBuf::from)
+        .collect();
+    let path = match wasm_files.as_slice() {
+        [one] => one.clone(),
+        [] => {
+            return Err(Error::ArtifactNotFound(format!(
+                "cargo produced no .wasm binary for {}",
+                manifest.display()
+            )))
+        }
+        _ => {
+            return Err(Error::ArtifactNotFound(format!(
+                "{} builds several binaries; choose one with --bin",
+                manifest.display()
+            )))
+        }
+    };
+    let bytes = std::fs::read(&path).map_err(|e| io_err(&path, e))?;
+    Ok((path, bytes))
+}
+
+/// Extracts a top-level string field from one line of Cargo's JSON output.
+fn json_string_field(line: &str, key: &str) -> Option<String> {
+    let start = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let mut value = String::new();
+    let mut chars = line[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                'n' => value.push('\n'),
+                't' => value.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    value.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => value.push(other),
+            },
+            c => value.push(c),
+        }
+    }
+    None
+}
+
+fn run(cmd: &mut Command, tool: &Path) -> Result<Output, Error> {
+    cmd.output().map_err(|source| Error::ToolNotFound { tool: tool.to_path_buf(), source })
+}
+
+fn tool_failed(tool: &'static str, out: &Output) -> Error {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if tool != "nasm" && stderr.contains("can't find crate for `core`") && stderr.contains(TARGET) {
+        return Error::MissingTarget;
+    }
+    Error::ToolFailed { tool, stderr }
+}
+
+fn io_err(path: &Path, source: std::io::Error) -> Error {
+    Error::Io { path: path.to_path_buf(), source }
+}
+
+fn create_parent(path: &Path) -> Result<(), Error> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => std::fs::create_dir_all(dir).map_err(|e| io_err(dir, e)),
+        None => Ok(()),
+    }
+}
+
+/// Writes `bytes` to `path`, creating parent directories.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    create_parent(path)?;
+    std::fs::write(path, bytes).map_err(|e| io_err(path, e))
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Result<Self, Error> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wasm86-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        Ok(TempDir(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_field_extraction() {
+        let line = r#"{"reason":"compiler-artifact","executable":"C:\\t\\a \"b\".wasm","x":1}"#;
+        assert_eq!(json_string_field(line, "executable").as_deref(), Some(r#"C:\t\a "b".wasm"#));
+        assert_eq!(json_string_field(r#"{"executable":null}"#, "executable"), None);
+    }
+
+    #[test]
+    fn rejects_garbage_input() {
+        assert!(matches!(translate(b"not wasm", &Options::default()), Err(Error::Translate(_))));
+    }
+}

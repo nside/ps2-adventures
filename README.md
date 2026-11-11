@@ -33,17 +33,13 @@ make emu-stop
 
 ## WASM-86: `#![no_std]` Rust on the 8086
 
-`wasm86` compiles `#![no_std]` Rust to a plain 8086 DOS `.COM`: `rustc` targets `wasm32v1-none`, then `wasm86` translates the WebAssembly to NASM (32-bit integers as register pairs, the 64 KB linear memory in its own DOS segment) and assembles it. Programs use the `wasm86-sdk` crate (`rust-dos/wasm86-sdk`) for `println!`, Mode `13h` video, the keyboard, BIOS ticks, ports and far memory. Floating point is rejected; use `wasm86_sdk::fixed::Fix16`.
+[`wasm86/`](wasm86/README.md) compiles `#![no_std]` Rust to plain 8086 DOS `.COM` files by way of WebAssembly, with an SDK for DOS, BIOS, keyboard and MCGA graphics. It is a self-contained package (its own Cargo workspaces, docs, tests and license) that does not depend on the rest of this repository.
 
 ```sh
 rustup target add wasm32v1-none
-make rust-demos                        # build/rusthi.com, fire.com, selftest.com
-uplink/target/release/wasm86 rust-dos --bin fire -o build/fire.com --emit-asm build/fire.asm
-pip install unicorn                    # once, for the off-hardware harness
-make rust-selftest UNICORN_PY=python3  # SELFTEST.COM must match the same checks run on the Mac
+make rust-demos                        # build/wasm86/{hello,sysinfo,fire,selftest}.com
+make rust-selftest UNICORN_PY=python3  # selftest under Unicorn must match a native run (pip install unicorn)
 ```
-
-`tools/dosemu.py` runs a `.COM` under Unicorn with just enough DOS and BIOS to profile it (`--profile`) or dump the Mode `13h` screen (`--vram-png`). Set `WASM86_NO_PEEPHOLE=1` to bisect a suspected optimizer miscompile. Generated code is correct but not fast yet: `FIRE.COM` (80x50 cells) runs at about 0.5 fps on 86Box's 8 MHz 8086.
 
 ## Documentation
 
@@ -59,9 +55,7 @@ make rust-selftest UNICORN_PY=python3  # SELFTEST.COM must match the same checks
 | `src/hello.asm`, `boot.asm`, `backup25.asm`, `lpt_*.asm` | Standalone test payloads, bare-metal floppy harness, legacy backup & `LPT1` bit-bang loaders |
 | `uplink/ps2-link/` | Rust protocol client, CP437/PNG screen decoder, 8086 scratch helpers, mock monitor, and `ps2-mon` CLI |
 | `uplink/ps2-mcp/` | Stdio JSON-RPC MCP server exposing 18 tools with system-file & raw-disk safety gates |
-| `uplink/wasm86/` | `#![no_std]` Rust (`wasm32v1-none`) to 8086 `.COM` compiler: WebAssembly parser, code generator, peephole optimizer, runtime |
-| `rust-dos/` | `wasm86-sdk` crate and Rust demos (`rusthi`, `fire`, compiler `selftest`) |
-| `tools/dosemu.py`, `tools/selftest-host.rs` | Unicorn-based DOS harness and the host reference for `make rust-selftest` |
+| `wasm86/` | WASM-86: `#![no_std]` Rust to 8086 `.COM` compiler, `wasm86-sdk`, examples, and the Unicorn DOS harness |
 | `src/vfd25.asm`, `vfd/` | Virtual floppy: `INT 13h` drive `A:` served over `COM1` by the `ps2-vfd` daemon ([docs/ps2-vfd.md](docs/ps2-vfd.md)) |
 | `uplink/src/main.rs` | Original `ps2-uplink` serial/LPT diagnostic and standalone backup utility |
 | `scripts/emu.sh` | Non-destructive 86Box launcher with `COM1` exposed on `build/emu/com1` |

@@ -1,0 +1,58 @@
+//! Host functions implemented by the `wasm86` runtime.
+//!
+//! These are the only imports a program may use: the compiler rejects any
+//! other import module and any name not listed here. Every parameter and
+//! return value is an `i32`; pointers are offsets into the program's 64 KB
+//! linear memory. Prefer the safe wrappers in the other modules.
+//!
+//! See `docs/abi.md` in the repository for how each call maps to 8086 code.
+
+#[link(wasm_import_module = "wasm86")]
+extern "C" {
+    /// Terminates the program with an exit code (`INT 21h AH=4Ch`).
+    pub fn exit(code: i32) -> !;
+    /// Writes `len` bytes to standard output, translating `\n` to CR LF.
+    pub fn print_bytes(ptr: *const u8, len: usize);
+    /// Sets the BIOS video mode (`INT 10h AH=00h`).
+    pub fn video_mode(mode: i32);
+    /// Moves the text cursor on page 0 (`INT 10h AH=02h`).
+    pub fn set_cursor(row: i32, col: i32);
+    /// Clears the 80x25 text screen to `attr` and homes the cursor.
+    pub fn clear_text(attr: i32);
+    /// Waits for the start of the next vertical retrace (port `3DAh`).
+    pub fn wait_vsync();
+    /// Sets one VGA/MCGA DAC entry to 6-bit `r, g, b`.
+    pub fn set_palette(idx: i32, r: i32, g: i32, b: i32);
+    /// Loads `count` consecutive DAC entries from RGB triples at `ptr`.
+    pub fn set_palette_block(ptr: *const u8, first: i32, count: i32);
+    /// Copies `byte_len` bytes from linear memory to `seg:dst_off`.
+    pub fn blit_vram(seg: i32, dst_off: i32, src_ptr: *const u8, byte_len: i32);
+    /// Draws a `w x h` byte image to `A000h` as 4x4 blocks starting at `dst_off`.
+    pub fn blit_x4(dst_off: i32, src_ptr: *const u8, w: i32, h: i32);
+    /// Writes a byte to `seg:off`.
+    pub fn poke_far8(seg: i32, off: i32, val: i32);
+    /// Writes a word to `seg:off`.
+    pub fn poke_far16(seg: i32, off: i32, val: i32);
+    /// Reads a byte from `seg:off`.
+    pub fn peek_far8(seg: i32, off: i32) -> i32;
+    /// Reads a word from `seg:off`.
+    pub fn peek_far16(seg: i32, off: i32) -> i32;
+    /// Reads an 8-bit I/O port.
+    pub fn port_in8(port: i32) -> i32;
+    /// Writes an 8-bit I/O port.
+    pub fn port_out8(port: i32, val: i32);
+    /// Returns `scancode << 8 | ascii` for a waiting key, or -1 (`INT 16h`).
+    pub fn key_poll() -> i32;
+    /// Blocks for a key and returns `scancode << 8 | ascii` (`INT 16h AH=00h`).
+    pub fn key_wait() -> i32;
+    /// Returns the BIOS tick counter at `0040:006C`.
+    pub fn ticks() -> i32;
+    /// Starts a PC speaker tone with PIT channel 2 divisor `divisor`.
+    pub fn speaker_on(divisor: i32);
+    /// Silences the PC speaker.
+    pub fn speaker_off();
+    /// Returns `major << 8 | minor` DOS version (`INT 21h AH=30h`).
+    pub fn dos_version() -> i32;
+    /// Returns conventional memory in KB (`INT 12h`).
+    pub fn mem_kb() -> i32;
+}

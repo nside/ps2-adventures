@@ -1,0 +1,139 @@
+# wasm86
+
+Compile `#![no_std]` Rust to Intel 8086 DOS `.COM` executables.
+
+`rustc` builds your program for `wasm32v1-none`, `wasm86` translates the
+WebAssembly into 8086 assembly, and NASM assembles a flat `.COM` file that
+runs on any IBM PC compatible under DOS 2.0 or later: an original 4.77 MHz
+PC, a PS/2 Model 25, DOSBox, 86Box.
+
+```rust
+#![no_std]
+#![no_main]
+
+use wasm86_sdk::{dos, entry, println};
+
+entry!(main);
+
+fn main() {
+    let (major, minor) = dos::version();
+    println!("Hello from Rust on DOS {major}.{minor:02}!");
+}
+```
+
+The `wasm86-sdk` crate provides the entry point, `println!`, and wrappers for
+DOS, BIOS, keyboard, video (text and MCGA/VGA mode `13h`), PC speaker, I/O
+ports and far memory, plus `Fix16` fixed-point math in place of floating point.
+
+## Getting started
+
+You need Rust 1.84 or later and [NASM](https://www.nasm.us/).
+
+1. Install the WebAssembly target and the compiler:
+
+   ```sh
+   rustup target add wasm32v1-none
+   cargo install --path wasm86/compiler    # from a checkout of this repository
+   ```
+
+2. Outside the checkout, create a binary crate and add the SDK:
+
+   ```sh
+   cargo new --bin hello && cd hello
+   cargo add wasm86-sdk --path /path/to/checkout/wasm86/sdk
+   ```
+
+3. Replace `src/main.rs` with the program above. Optionally, add a release
+   profile to `Cargo.toml`; it shrinks this program from 11 KB to 7 KB:
+
+   ```toml
+   [profile.release]
+   opt-level = "z"
+   lto = true
+   panic = "abort"
+   ```
+
+4. Compile:
+
+   ```sh
+   wasm86 . -o HELLO.COM
+   ```
+
+   `wasm86` runs `cargo build --release --target wasm32v1-none` with the
+   flags the backend needs, then translates and assembles the result.
+
+5. Copy `HELLO.COM` to a DOS machine, floppy image or DOSBox directory and run
+   `HELLO`.
+
+## How-to guides
+
+**Compile a single file** without a Cargo project: `wasm86 main.rs -o MAIN.COM`.
+Without the SDK, declare the host functions yourself (see [docs/abi.md](docs/abi.md)).
+
+**Pick a binary** from a package with several: `wasm86 . --bin fire -o FIRE.COM`.
+
+**Read the generated assembly**: add `-S out.asm`. Use `-S` alone to skip NASM.
+
+**Compile an existing `.wasm` module**: `wasm86 prog.wasm -o PROG.COM`. It
+must have been linked with the flags in `wasm86::RUSTC_CODEGEN_FLAGS`.
+
+**Investigate a suspected miscompile**: rebuild with `--no-peephole`. If the
+program then behaves, the optimizer is at fault; otherwise reduce the program
+and compare `-S` output. `tools/dosemu.py` runs a `.COM` under
+[Unicorn](https://www.unicorn-engine.org/) with just enough DOS and BIOS to
+trace it (`--trace`), count instructions per address (`--profile`), or save the
+mode `13h` screen (`--vram-png`).
+
+**Use a specific tool**: set `NASM`, `CARGO` or `RUSTC`.
+
+## Limits
+
+| | |
+|---|---|
+| CPU | 8086/8088 instructions only; no FPU |
+| Program image | 65,024 bytes (the DOS `.COM` limit) |
+| Linear memory | One 64 KB WebAssembly page: statics, heap, and a 16 KB Rust stack |
+| RAM needed | The image size plus 72 KB of free conventional memory |
+| Floating point | Rejected at compile time; use `wasm86_sdk::fixed::Fix16` |
+| `std`, `alloc` | Not available; there is no global allocator |
+| Imports | Only the `wasm86` host functions |
+| Panics | Print the message in text mode and exit with code 255 |
+| Traps (out-of-bounds access, `unreachable`, divide by zero) | Print a message and exit with code 255 |
+
+Generated code is correct but not fast: 32-bit values are register pairs, and
+locals live in memory. The `fire` example (an 80x50 cell simulation) runs at
+about 0.5 frames per second on an 8 MHz 8086.
+
+## Examples
+
+`examples/` is a separate Cargo workspace:
+
+| Example | Shows |
+|---|---|
+| `hello` | Console output and keyboard input |
+| `sysinfo` | DOS and BIOS queries, 64-bit math, `Fix16` |
+| `fire` | Mode `13h` graphics, palette, timing |
+| `selftest` | Hashes of integer operations, compared with a native run by the test suite |
+
+```sh
+make examples          # target/dos/*.com
+```
+
+## Development
+
+```sh
+make test              # unit and end-to-end tests (needs nasm and the wasm32v1-none target)
+make selftest          # run the selftest example under Unicorn (pip install unicorn)
+make lint              # rustfmt, clippy and rustdoc with warnings denied
+```
+
+[docs/design.md](docs/design.md) explains how the translation works.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license,
+shall be dual licensed as above, without any additional terms or conditions.

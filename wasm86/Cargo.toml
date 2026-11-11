@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["compiler", "sdk"]
+# Examples build for wasm32v1-none through the compiler; they are their own workspace.
+exclude = ["examples"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+license = "MIT OR Apache-2.0"
+authors = ["Denis Laprise <git@2ni.net>"]
+keywords = ["8086", "dos", "retro", "webassembly", "compiler"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

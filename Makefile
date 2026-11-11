@@ -17,12 +17,12 @@ UPLINK_BIN := uplink/target/release/ps2-uplink
 MON25_COM  := $(BUILD_DIR)/mon25.com
 MCP_BIN    := uplink/target/release/ps2-mcp
 MON_BIN    := uplink/target/release/ps2-mon
-CC_BIN     := uplink/target/release/wasm86
+WASM86_BIN := wasm86/target/release/wasm86
 UPLINK_SRC := uplink/Cargo.toml uplink/src/main.rs \
-              $(shell find uplink/ps2-link uplink/ps2-mcp uplink/wasm86 -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
-RUST_SRC   := $(shell find rust-dos -path rust-dos/target -prune -o \( -name '*.rs' -o -name '*.toml' \) -print)
-RUST_DEMOS := rusthi fire selftest
-RUST_COMS  := $(RUST_DEMOS:%=$(BUILD_DIR)/%.com)
+              $(shell find uplink/ps2-link uplink/ps2-mcp -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
+WASM86_SRC := $(shell find wasm86/compiler wasm86/sdk wasm86/examples -name target -prune -o \( -name '*.rs' -o -name '*.toml' \) -print)
+RUST_DEMOS := hello sysinfo fire selftest
+RUST_COMS  := $(RUST_DEMOS:%=$(BUILD_DIR)/wasm86/%.com)
 # Python with the `unicorn` package, for the off-hardware DOS harness
 UNICORN_PY ?= python3
 
@@ -63,23 +63,23 @@ $(BUILD_DIR)/%.com: src/demos/%.asm | $(BUILD_DIR)
 
 demos: $(BUILD_DIR)/plasma.com $(BUILD_DIR)/banner.com
 
-# #![no_std] Rust demos (rust-dos/bins/NAME -> build/NAME.com) via wasm86;
-# needs `rustup target add wasm32v1-none`
-$(RUST_COMS): $(BUILD_DIR)/%.com: $(CC_BIN) $(RUST_SRC) | $(BUILD_DIR)
-	NASM=$(NASM) $(CC_BIN) rust-dos --bin $* -o $@
+# #![no_std] Rust demos (wasm86/examples/NAME -> build/wasm86/NAME.com);
+# needs `rustup target add wasm32v1-none`. See wasm86/README.md.
+$(WASM86_BIN): $(WASM86_SRC)
+	$(CARGO) build --release --manifest-path wasm86/Cargo.toml
+
+$(RUST_COMS): $(BUILD_DIR)/wasm86/%.com: $(WASM86_BIN) $(WASM86_SRC)
+	NASM=$(NASM) $(WASM86_BIN) -q wasm86/examples/$* -o $@
 
 rust-demos: $(RUST_COMS)
 
-# Runs SELFTEST.COM in tools/dosemu.py and compares it with the same checks
-# compiled for this Mac; any difference is a wasm86 miscompile.
-rust-selftest: $(BUILD_DIR)/selftest.com
-	rustc -O --edition 2021 tools/selftest-host.rs -o $(BUILD_DIR)/selftest-host
-	$(BUILD_DIR)/selftest-host > $(BUILD_DIR)/selftest.expected
-	$(UNICORN_PY) tools/dosemu.py $< 2>/dev/null | tr -d '\r' | grep . > $(BUILD_DIR)/selftest.actual
-	diff $(BUILD_DIR)/selftest.expected $(BUILD_DIR)/selftest.actual && echo "wasm86 selftest: OK"
+# Runs the selftest example under Unicorn and compares it with the same checks
+# run natively; any difference is a wasm86 miscompile.
+rust-selftest:
+	NASM=$(NASM) $(MAKE) -C wasm86 selftest CARGO=$(CARGO) UNICORN_PY=$(UNICORN_PY)
 
-# One cargo workspace builds ps2-uplink, ps2-mon, ps2-mcp and wasm86 together
-$(UPLINK_BIN) $(MCP_BIN) $(MON_BIN) $(CC_BIN): $(UPLINK_SRC)
+# One cargo workspace builds ps2-uplink, ps2-mon and ps2-mcp together
+$(UPLINK_BIN) $(MCP_BIN) $(MON_BIN): $(UPLINK_SRC)
 	NASM=$(NASM) $(CARGO) build --release --manifest-path uplink/Cargo.toml
 
 uplink: $(UPLINK_BIN)

@@ -1,0 +1,155 @@
+//! `wasm86` command-line driver.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use wasm86::{Options, Toolchain};
+
+type BoxError = Box<dyn std::error::Error>;
+
+const USAGE: &str = "\
+Compile #![no_std] Rust to Intel 8086 DOS .COM executables.
+
+Usage: wasm86 [OPTIONS] <INPUT>
+
+INPUT is a Cargo.toml, a crate directory, a single .rs file, or a .wasm module.
+
+Options:
+  -o, --out <FILE>        Write the .COM executable to FILE
+  -S, --emit-asm <FILE>   Write the generated NASM source to FILE
+      --bin <NAME>        Binary to build when the package has several
+      --sdk-rlib <FILE>   libwasm86_sdk.rlib to link when INPUT is a .rs file
+      --no-peephole       Disable the peephole optimizer
+  -q, --quiet             Print nothing on success
+  -h, --help              Print help
+  -V, --version           Print version
+
+At least one of --out and --emit-asm is required.
+
+Environment:
+  NASM, CARGO, RUSTC      Override the tools wasm86 runs
+";
+
+#[derive(Default)]
+struct Args {
+    input: Option<PathBuf>,
+    out: Option<PathBuf>,
+    emit_asm: Option<PathBuf>,
+    bin: Option<String>,
+    sdk_rlib: Option<PathBuf>,
+    no_peephole: bool,
+    quiet: bool,
+}
+
+enum Parsed {
+    Run(Args),
+    Exit,
+}
+
+fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
+    let mut args = Args::default();
+    let mut it = raw.into_iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, String> {
+            inline.clone().or_else(|| it.next()).ok_or_else(|| format!("{name} requires a value"))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(Parsed::Exit);
+            }
+            "-V" | "--version" => {
+                println!("wasm86 {}", env!("CARGO_PKG_VERSION"));
+                return Ok(Parsed::Exit);
+            }
+            "-o" | "--out" => args.out = Some(value(&flag)?.into()),
+            "-S" | "--emit-asm" => args.emit_asm = Some(value(&flag)?.into()),
+            "--bin" => args.bin = Some(value(&flag)?),
+            "--sdk-rlib" => args.sdk_rlib = Some(value(&flag)?.into()),
+            "--no-peephole" => args.no_peephole = true,
+            "-q" | "--quiet" => args.quiet = true,
+            f if f.starts_with('-') && f.len() > 1 => {
+                return Err(format!("unknown option `{f}` (see --help)"))
+            }
+            _ if args.input.is_some() => return Err(format!("unexpected argument `{arg}`")),
+            _ => args.input = Some(arg.into()),
+        }
+    }
+    if args.input.is_none() {
+        return Err("missing INPUT (see --help)".into());
+    }
+    if args.out.is_none() && args.emit_asm.is_none() {
+        return Err("nothing to do: pass --out and/or --emit-asm".into());
+    }
+    Ok(Parsed::Run(args))
+}
+
+fn load_wasm(input: &Path, args: &Args, tools: &Toolchain) -> Result<Vec<u8>, BoxError> {
+    let manifest = if input.is_dir() {
+        Some(input.join("Cargo.toml"))
+    } else if input.file_name().is_some_and(|n| n == "Cargo.toml") {
+        Some(input.to_path_buf())
+    } else {
+        None
+    };
+    if let Some(manifest) = manifest {
+        if !manifest.is_file() {
+            return Err(format!("no Cargo.toml in {}", input.display()).into());
+        }
+        return Ok(wasm86::build_cargo_bin(&manifest, args.bin.as_deref(), tools)?.1);
+    }
+    match input.extension().and_then(|e| e.to_str()) {
+        Some("wasm") => std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()).into()),
+        Some("rs") => Ok(wasm86::build_rs_file(input, args.sdk_rlib.as_deref(), tools)?),
+        _ if !input.exists() => Err(format!("{}: no such file or directory", input.display()).into()),
+        _ => {
+            Err(format!("{}: expected a Cargo.toml, crate directory, .rs or .wasm file", input.display())
+                .into())
+        }
+    }
+}
+
+fn run(args: Args) -> Result<(), BoxError> {
+    let tools = Toolchain::detect();
+    let input = args.input.as_deref().expect("checked by parse_args");
+    let wasm = load_wasm(input, &args, &tools)?;
+
+    let mut options = Options::default();
+    options.peephole = !args.no_peephole;
+    let asm = wasm86::translate(&wasm, &options)?;
+
+    if let Some(path) = &args.emit_asm {
+        wasm86::write_file(path, asm.as_bytes())?;
+    }
+    if let Some(out) = &args.out {
+        let size = wasm86::assemble(&asm, out, &tools)?;
+        if !args.quiet {
+            eprintln!(
+                "wasm86: {} -> {} ({size} bytes, {}% of the .COM limit)",
+                input.display(),
+                out.display(),
+                size * 100 / wasm86::MAX_COM_SIZE
+            );
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result =
+        parse_args(std::env::args().skip(1)).map_err(BoxError::from).and_then(|parsed| match parsed {
+            Parsed::Run(args) => run(args),
+            Parsed::Exit => Ok(()),
+        });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("wasm86: error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "wasm86"
+description = "Compile #![no_std] Rust to Intel 8086 DOS .COM executables via WebAssembly"
+readme = "../README.md"
+documentation = "https://docs.rs/wasm86"
+categories = ["compilers", "command-line-utilities", "embedded"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+keywords.workspace = true
+# The end-to-end tests build the sibling examples workspace.
+exclude = ["tests"]
+
+[[bin]]
+name = "wasm86"
+path = "src/main.rs"
+
+[lints]
+workspace = true
