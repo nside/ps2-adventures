@@ -1,5 +1,0 @@
-[package]
-name = "ps2-sdk"
-version = "0.1.0"
-edition = "2021"
-description = "Safe #![no_std] SDK for IBM PS/2 Model 25 (8086 + MCGA + PC-DOS 3.30) compiled via ps2-cc"

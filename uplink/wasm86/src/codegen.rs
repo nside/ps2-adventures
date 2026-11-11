@@ -317,7 +317,7 @@ pub fn translate(m: &Module) -> Result<String, String> {
         let func_idx = (m.imports.len() + def_idx) as u32;
         let mut body_asm = String::new();
         emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter)?;
-        if std::env::var_os("PS2CC_NO_PEEPHOLE").is_some() {
+        if std::env::var_os("WASM86_NO_PEEPHOLE").is_some() {
             asm.push_str(&body_asm);
         } else {
             asm.push_str(&crate::peephole::optimize(&body_asm));

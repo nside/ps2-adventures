@@ -6,23 +6,23 @@ version = 4
 name = "fire"
 version = "0.1.0"
 dependencies = [
- "ps2-sdk",
+ "wasm86-sdk",
 ]
-
-[[package]]
-name = "ps2-sdk"
-version = "0.1.0"
 
 [[package]]
 name = "rusthi"
 version = "0.1.0"
 dependencies = [
- "ps2-sdk",
+ "wasm86-sdk",
 ]
 
 [[package]]
 name = "selftest"
 version = "0.1.0"
 dependencies = [
- "ps2-sdk",
+ "wasm86-sdk",
 ]
+
+[[package]]
+name = "wasm86-sdk"
+version = "0.1.0"

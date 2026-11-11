@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal DOS .COM harness on Unicorn for debugging ps2-cc output off-hardware.
+"""Minimal DOS .COM harness on Unicorn for debugging wasm86 output off-hardware.
 
 Usage: dosemu.py FILE.COM [--max N] [--trace] [--keys STR]
 """

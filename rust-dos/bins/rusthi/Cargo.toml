@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ps2-sdk = { path = "../../ps2-sdk" }
+wasm86-sdk = { path = "../../wasm86-sdk" }

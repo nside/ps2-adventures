@@ -1,9 +1,9 @@
 [package]
-name = "ps2-cc"
+name = "wasm86"
 version = "0.1.0"
 edition = "2021"
 description = "Compiles #![no_std] Rust (via wasm32v1-none) to pure Intel 8086 DOS .COM binaries"
 
 [[bin]]
-name = "ps2-cc"
+name = "wasm86"
 path = "src/main.rs"

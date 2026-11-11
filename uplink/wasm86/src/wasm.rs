@@ -342,7 +342,7 @@ impl<'a> Reader<'a> {
             0x7E => Ok(ValType::I64),
             0x7D | 0x7C => Err(
                 "floating-point types (f32/f64) are not supported on the FPU-less Intel 8086; \
-                 use integer math or ps2_sdk::fixed::Fix16"
+                 use integer math or wasm86_sdk::fixed::Fix16"
                     .into(),
             ),
             other => Err(format!("unsupported WASM value type 0x{other:02X}")),
@@ -791,7 +791,7 @@ fn parse_instructions(r: &mut Reader<'_>, func_idx: usize) -> Result<Vec<Instr>,
             0x43 | 0x44 | 0x5B..=0x66 | 0x8B..=0xA6 | 0xA8..=0xAB | 0xAE..=0xBF => {
                 return Err(format!(
                     "floating-point instruction (0x{op:02X}) in function #{func_idx}: \
-                     Intel 8086 has no FPU; use integer or ps2_sdk::fixed::Fix16 math"
+                     Intel 8086 has no FPU; use integer or wasm86_sdk::fixed::Fix16 math"
                 ));
             }
             other => {

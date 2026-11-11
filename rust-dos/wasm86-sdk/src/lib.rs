@@ -1,5 +1,5 @@
 //! `#![no_std]` SDK for the IBM PS/2 Model 25 (`8525-004`, Intel 8086 @ 8 MHz,
-//! MCGA, PC-DOS 3.30), compiled to pure 16-bit DOS `.COM` binaries by `ps2-cc`.
+//! MCGA, PC-DOS 3.30), compiled to pure 16-bit DOS `.COM` binaries by `wasm86`.
 
 #![no_std]
 

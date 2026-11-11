@@ -1,26 +1,26 @@
-//! CLI driver for `ps2-cc`: compiles `#![no_std]` Rust crates, `.rs` files, or
+//! CLI driver for `wasm86`: compiles `#![no_std]` Rust crates, `.rs` files, or
 //! `.wasm` binaries directly into pure Intel 8086 DOS `.COM` executables.
 
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use ps2_cc::{assemble_com, compile_cargo_bin, compile_single_rs, wasm_to_nasm};
+use wasm86::{assemble_com, compile_cargo_bin, compile_single_rs, wasm_to_nasm};
 
 const USAGE: &str = "\
-ps2-cc: #![no_std] Rust -> pure Intel 8086 DOS .COM compiler
+wasm86: #![no_std] Rust -> pure Intel 8086 DOS .COM compiler
 
 usage:
-  ps2-cc <INPUT.rs | INPUT.wasm | Cargo.toml | CRATE_DIR> -o OUTPUT.com [options]
+  wasm86 <INPUT.rs | INPUT.wasm | Cargo.toml | CRATE_DIR> -o OUTPUT.com [options]
 
 options:
   -o, --out FILE.com        output 16-bit DOS .COM binary path (required)
   --bin NAME                binary target name when compiling a Cargo workspace/crate
   --emit-asm FILE.asm       also save the generated 8086 NASM assembly listing
-  --sdk-rlib FILE.rlib      optional libps2_sdk.rlib when compiling a standalone .rs file
+  --sdk-rlib FILE.rlib      optional libwasm86_sdk.rlib when compiling a standalone .rs file
 ";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
-    eprintln!("ps2-cc: {msg}");
+    eprintln!("wasm86: {msg}");
     exit(1);
 }
 
@@ -89,7 +89,7 @@ fn main() {
         assemble_com(&asm, &out_com, emit_asm.as_deref()).unwrap_or_else(|e| fail(e));
 
     println!(
-        "ps2-cc: {} ({} B wasm) -> {} ({} B 8086 .COM)",
+        "wasm86: {} ({} B wasm) -> {} ({} B 8086 .COM)",
         label,
         wasm_bytes.len(),
         out_com.display(),

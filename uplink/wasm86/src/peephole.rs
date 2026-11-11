@@ -12,7 +12,7 @@
 //! Labels, branches, calls and anything else touching SP end a window.
 //!
 //! Later rules fold constants into immediates, inline constant shifts, drop
-//! dead register loads, and update locals in place. Set `PS2CC_NO_PEEPHOLE=1`
+//! dead register loads, and update locals in place. Set `WASM86_NO_PEEPHOLE=1`
 //! to skip the pass when bisecting a miscompile.
 
 const MAX_WINDOW: usize = 6;

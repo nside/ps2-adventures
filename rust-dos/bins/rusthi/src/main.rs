@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-use ps2_sdk::fixed::Fix16;
-use ps2_sdk::{entry, println, sys};
+use wasm86_sdk::fixed::Fix16;
+use wasm86_sdk::{entry, println, sys};
 
 entry!(main);
 

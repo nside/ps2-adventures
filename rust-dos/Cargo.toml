@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "ps2-sdk",
+    "wasm86-sdk",
     "bins/rusthi",
     "bins/fire",
     "bins/selftest",

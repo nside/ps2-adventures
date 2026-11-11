@@ -1,4 +1,4 @@
-//! `ps2-cc`: `#![no_std]` Rust (`wasm32v1-none`) -> pure Intel 8086 DOS `.COM` compiler.
+//! `wasm86`: `#![no_std]` Rust (`wasm32v1-none`) -> pure Intel 8086 DOS `.COM` compiler.
 
 pub mod codegen;
 pub mod peephole;
@@ -68,7 +68,7 @@ pub fn find_rustc() -> String {
 
 /// Assembles an 8086 NASM source string into a flat `.COM` binary.
 pub fn assemble_com(asm_source: &str, out_com: &Path, keep_asm: Option<&Path>) -> Result<usize, String> {
-    let tmp_dir = unique_tmp_dir("ps2-cc-asm")?;
+    let tmp_dir = unique_tmp_dir("wasm86-asm")?;
     let tmp_asm = tmp_dir.join("out.asm");
     let asm_path = keep_asm.unwrap_or(&tmp_asm);
 
@@ -115,7 +115,7 @@ pub fn assemble_com(asm_source: &str, out_com: &Path, keep_asm: Option<&Path>) -
 /// Compiles a standalone `#![no_std]` `.rs` file via `rustc --target=wasm32v1-none`
 /// into a `.wasm` binary.
 pub fn compile_single_rs(rs_path: &Path, sdk_rlib: Option<&Path>) -> Result<Vec<u8>, String> {
-    let tmp_dir = unique_tmp_dir("ps2-cc-rs")?;
+    let tmp_dir = unique_tmp_dir("wasm86-rs")?;
     let out_wasm = tmp_dir.join("out.wasm");
 
     let mut cmd = Command::new(find_rustc());
@@ -143,7 +143,7 @@ pub fn compile_single_rs(rs_path: &Path, sdk_rlib: Option<&Path>) -> Result<Vec<
     ]);
     if let Some(rlib) = sdk_rlib {
         cmd.arg("--extern")
-            .arg(format!("ps2_sdk={}", rlib.display()));
+            .arg(format!("wasm86_sdk={}", rlib.display()));
     }
     cmd.arg(rs_path).arg("-o").arg(&out_wasm);
 
@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn compiles_rust_arithmetic_and_control_flow_to_8086_com() {
-        let tmp = unique_tmp_dir("ps2-cc-test").unwrap();
+        let tmp = unique_tmp_dir("wasm86-test").unwrap();
         let rs = tmp.join("smoke.rs");
         let com = tmp.join("smoke.com");
         let asm_file = tmp.join("smoke.asm");
@@ -311,7 +311,7 @@ pub extern "C" fn _start() {
 
     #[test]
     fn rejects_floating_point_instructions_cleanly() {
-        let tmp = unique_tmp_dir("ps2-cc-fp").unwrap();
+        let tmp = unique_tmp_dir("wasm86-fp").unwrap();
         let rs = tmp.join("bad_fp.rs");
         std::fs::write(
             &rs,

@@ -9,7 +9,7 @@
 //!   `W`     -> toggle wind direction
 //!   `Esc` / `Q` -> exit cleanly back to `80x25` DOS text mode
 
-use ps2_sdk::{entry, input, println, sys, video};
+use wasm86_sdk::{entry, input, println, sys, video};
 
 entry!(main);
 

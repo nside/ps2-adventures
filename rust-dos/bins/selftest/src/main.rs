@@ -4,7 +4,7 @@
 //! Compiler self-test: prints one hash per group of integer operations.
 //! `tools/selftest-host.rs` prints the reference values from the same checks.
 
-use ps2_sdk::{entry, println};
+use wasm86_sdk::{entry, println};
 
 mod checks;
 
