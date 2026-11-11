@@ -31,6 +31,20 @@ make e2e          # run 20 end-to-end checks through the MCP server
 make emu-stop
 ```
 
+## `#![no_std]` Rust to `.COM` (`ps2-cc`)
+
+`ps2-cc` compiles `#![no_std]` Rust to a plain 8086 DOS `.COM`: `rustc` targets `wasm32v1-none`, then `ps2-cc` translates the WebAssembly to NASM (32-bit integers as register pairs, the 64 KB linear memory in its own DOS segment) and assembles it. Programs use the `ps2-sdk` crate (`rust-dos/ps2-sdk`) for `println!`, Mode `13h` video, the keyboard, BIOS ticks, ports and far memory. Floating point is rejected; use `ps2_sdk::fixed::Fix16`.
+
+```sh
+rustup target add wasm32v1-none
+make rust-demos                        # build/rusthi.com, fire.com, selftest.com
+uplink/target/release/ps2-cc rust-dos --bin fire -o build/fire.com --emit-asm build/fire.asm
+pip install unicorn                    # once, for the off-hardware harness
+make rust-selftest UNICORN_PY=python3  # SELFTEST.COM must match the same checks run on the Mac
+```
+
+`tools/dosemu.py` runs a `.COM` under Unicorn with just enough DOS and BIOS to profile it (`--profile`) or dump the Mode `13h` screen (`--vram-png`). Set `PS2CC_NO_PEEPHOLE=1` to bisect a suspected optimizer miscompile. Generated code is correct but not fast yet: `FIRE.COM` (80x50 cells) runs at about 0.5 fps on 86Box's 8 MHz 8086.
+
 ## Documentation
 
 - **[How-To Guide (`docs/ps2-mcp.md`)](docs/ps2-mcp.md)** — Running against 86Box, using `ps2-mon` and Claude Code MCP tools, bootstrapping `MON25.COM` onto the physical PS/2 via `DEBUG < COM1`, taking ROM/disk backups, and troubleshooting.
@@ -45,6 +59,10 @@ make emu-stop
 | `src/hello.asm`, `boot.asm`, `backup25.asm`, `lpt_*.asm` | Standalone test payloads, bare-metal floppy harness, legacy backup & `LPT1` bit-bang loaders |
 | `uplink/ps2-link/` | Rust protocol client, CP437/PNG screen decoder, 8086 scratch helpers, mock monitor, and `ps2-mon` CLI |
 | `uplink/ps2-mcp/` | Stdio JSON-RPC MCP server exposing 18 tools with system-file & raw-disk safety gates |
+| `uplink/ps2-cc/` | `#![no_std]` Rust (`wasm32v1-none`) to 8086 `.COM` compiler: WebAssembly parser, code generator, peephole optimizer, runtime |
+| `rust-dos/` | `ps2-sdk` crate and Rust demos (`rusthi`, `fire`, compiler `selftest`) |
+| `tools/dosemu.py`, `tools/selftest-host.rs` | Unicorn-based DOS harness and the host reference for `make rust-selftest` |
+| `src/vfd25.asm`, `vfd/` | Virtual floppy: `INT 13h` drive `A:` served over `COM1` by the `ps2-vfd` daemon ([docs/ps2-vfd.md](docs/ps2-vfd.md)) |
 | `uplink/src/main.rs` | Original `ps2-uplink` serial/LPT diagnostic and standalone backup utility |
 | `scripts/emu.sh` | Non-destructive 86Box launcher with `COM1` exposed on `build/emu/com1` |
 | `scripts/mcp_e2e.py` | End-to-end MCP regression suite against the booted emulator |

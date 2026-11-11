@@ -19,6 +19,7 @@ pub mod raw {
         pub fn set_palette(idx: i32, r: i32, g: i32, b: i32);
         pub fn set_palette_block(ptr: *const u8, first: i32, count: i32);
         pub fn blit_vram(seg: i32, dst_off: i32, src_ptr: *const u8, byte_len: i32);
+        pub fn blit_x4(dst_off: i32, src_ptr: *const u8, w: i32, h: i32);
         pub fn poke_far8(seg: i32, off: i32, val: i32);
         pub fn poke_far16(seg: i32, off: i32, val: i32);
         pub fn peek_far8(seg: i32, off: i32) -> i32;
@@ -179,6 +180,20 @@ pub mod video {
                     n as i32,
                 );
             }
+        }
+    }
+
+    /// Draws a `w x h` byte image to mode `13h` as `4x4` pixel blocks, top-left
+    /// at screen row `y4 * 4`. `w` is clamped to 80 and rows to the screen.
+    #[inline]
+    pub fn blit_x4(y4: usize, w: usize, h: usize, pixels: &[u8]) {
+        let w = w.min(80);
+        let h = h.min(50usize.saturating_sub(y4));
+        if w == 0 || h == 0 || pixels.len() < w * h {
+            return;
+        }
+        unsafe {
+            raw::blit_x4((y4 * 4 * 320) as i32, pixels.as_ptr(), w as i32, h as i32);
         }
     }
 

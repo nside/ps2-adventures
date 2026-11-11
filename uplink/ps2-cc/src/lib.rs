@@ -1,6 +1,7 @@
 //! `ps2-cc`: `#![no_std]` Rust (`wasm32v1-none`) -> pure Intel 8086 DOS `.COM` compiler.
 
 pub mod codegen;
+pub mod peephole;
 pub mod runtime;
 pub mod wasm;
 
@@ -132,6 +133,8 @@ pub fn compile_single_rs(rs_path: &Path, sdk_rlib: Option<&Path>) -> Result<Vec<
         "-C",
         "strip=symbols",
         "-C",
+        "target-feature=+bulk-memory",
+        "-C",
         "link-arg=-zstack-size=16384",
         "-C",
         "link-arg=--initial-memory=65536",
@@ -169,6 +172,7 @@ pub fn compile_cargo_bin(manifest_path: &Path, bin_name: Option<&str>) -> Result
         cmd.args(["--bin", bin]);
     }
     let flags = [
+        "-C target-feature=+bulk-memory",
         "-C link-arg=-zstack-size=16384",
         "-C link-arg=--initial-memory=65536",
         "-C link-arg=--max-memory=65536",

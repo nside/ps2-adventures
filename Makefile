@@ -17,10 +17,16 @@ UPLINK_BIN := uplink/target/release/ps2-uplink
 MON25_COM  := $(BUILD_DIR)/mon25.com
 MCP_BIN    := uplink/target/release/ps2-mcp
 MON_BIN    := uplink/target/release/ps2-mon
+CC_BIN     := uplink/target/release/ps2-cc
 UPLINK_SRC := uplink/Cargo.toml uplink/src/main.rs \
-              $(shell find uplink/ps2-link uplink/ps2-mcp -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
+              $(shell find uplink/ps2-link uplink/ps2-mcp uplink/ps2-cc -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
+RUST_SRC   := $(shell find rust-dos -path rust-dos/target -prune -o \( -name '*.rs' -o -name '*.toml' \) -print)
+RUST_DEMOS := rusthi fire selftest
+RUST_COMS  := $(RUST_DEMOS:%=$(BUILD_DIR)/%.com)
+# Python with the `unicorn` package, for the off-hardware DOS harness
+UNICORN_PY ?= python3
 
-.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 demos mcp test e2e emu-start emu-stop emu-status
+.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 demos rust-demos rust-selftest mcp test e2e emu-start emu-stop emu-status
 
 all: $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) $(UPLINK_BIN) sync-hdd
 
@@ -57,8 +63,23 @@ $(BUILD_DIR)/%.com: src/demos/%.asm | $(BUILD_DIR)
 
 demos: $(BUILD_DIR)/plasma.com $(BUILD_DIR)/banner.com
 
-# One cargo workspace builds ps2-uplink, ps2-mon and ps2-mcp together
-$(UPLINK_BIN) $(MCP_BIN) $(MON_BIN): $(UPLINK_SRC)
+# #![no_std] Rust demos (rust-dos/bins/NAME -> build/NAME.com) via ps2-cc;
+# needs `rustup target add wasm32v1-none`
+$(RUST_COMS): $(BUILD_DIR)/%.com: $(CC_BIN) $(RUST_SRC) | $(BUILD_DIR)
+	NASM=$(NASM) $(CC_BIN) rust-dos --bin $* -o $@
+
+rust-demos: $(RUST_COMS)
+
+# Runs SELFTEST.COM in tools/dosemu.py and compares it with the same checks
+# compiled for this Mac; any difference is a ps2-cc miscompile.
+rust-selftest: $(BUILD_DIR)/selftest.com
+	rustc -O --edition 2021 tools/selftest-host.rs -o $(BUILD_DIR)/selftest-host
+	$(BUILD_DIR)/selftest-host > $(BUILD_DIR)/selftest.expected
+	$(UNICORN_PY) tools/dosemu.py $< 2>/dev/null | tr -d '\r' | grep . > $(BUILD_DIR)/selftest.actual
+	diff $(BUILD_DIR)/selftest.expected $(BUILD_DIR)/selftest.actual && echo "ps2-cc selftest: OK"
+
+# One cargo workspace builds ps2-uplink, ps2-mon, ps2-mcp and ps2-cc together
+$(UPLINK_BIN) $(MCP_BIN) $(MON_BIN) $(CC_BIN): $(UPLINK_SRC)
 	NASM=$(NASM) $(CARGO) build --release --manifest-path uplink/Cargo.toml
 
 uplink: $(UPLINK_BIN)

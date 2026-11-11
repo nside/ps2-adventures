@@ -96,6 +96,81 @@ enum Cmp32Kind {
     GeU,
 }
 
+/// A comparison whose operands are already popped into registers
+/// (`a` in DX:AX, `b` in CX:BX) and that a following `br_if`/`if` consumes.
+#[derive(Clone, Copy, Debug)]
+enum Cond {
+    Cmp(Cmp32Kind),
+    Eqz,
+    Nez,
+}
+
+impl Cond {
+    fn inverse(self) -> Cond {
+        use Cmp32Kind::*;
+        match self {
+            Cond::Eqz => Cond::Nez,
+            Cond::Nez => Cond::Eqz,
+            Cond::Cmp(k) => Cond::Cmp(match k {
+                Eq => Ne,
+                Ne => Eq,
+                LtS => GeS,
+                GeS => LtS,
+                GtS => LeS,
+                LeS => GtS,
+                LtU => GeU,
+                GeU => LtU,
+                GtU => LeU,
+                LeU => GtU,
+            }),
+        }
+    }
+}
+
+/// Jumps (short) to `.L{false_l}` when `cond` is false; falls through when true.
+fn emit_cond_false_jump(asm: &mut String, cond: Cond, false_l: u32, lbl: &mut u32) {
+    use Cmp32Kind::*;
+    let k = match cond {
+        Cond::Eqz => {
+            writeln!(asm, "    or   ax, dx\n    jnz  .L{false_l}").unwrap();
+            return;
+        }
+        Cond::Nez => {
+            writeln!(asm, "    or   ax, dx\n    jz   .L{false_l}").unwrap();
+            return;
+        }
+        Cond::Cmp(k) => k,
+    };
+    match k {
+        Eq => {
+            writeln!(asm, "    cmp  ax, bx\n    jne  .L{false_l}\n    cmp  dx, cx\n    jne  .L{false_l}").unwrap();
+        }
+        Ne => {
+            let t = fresh_lbl(lbl);
+            writeln!(asm, "    cmp  ax, bx\n    jne  .L{t}\n    cmp  dx, cx\n    je   .L{false_l}\n.L{t}:").unwrap();
+        }
+        _ => {
+            let (hi_true, hi_false, lo_false) = match k {
+                LtS => ("jl", "jg", "jae"),
+                GtS => ("jg", "jl", "jbe"),
+                LeS => ("jl", "jg", "ja"),
+                GeS => ("jg", "jl", "jb"),
+                LtU => ("jb", "ja", "jae"),
+                GtU => ("ja", "jb", "jbe"),
+                LeU => ("jb", "ja", "ja"),
+                GeU => ("ja", "jb", "jb"),
+                Eq | Ne => unreachable!(),
+            };
+            let t = fresh_lbl(lbl);
+            writeln!(
+                asm,
+                "    cmp  dx, cx\n    {hi_true:<4} .L{t}\n    {hi_false:<4} .L{false_l}\n    cmp  ax, bx\n    {lo_false:<4} .L{false_l}\n.L{t}:"
+            )
+            .unwrap();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Cmp64Kind {
     Eq,
@@ -240,7 +315,13 @@ pub fn translate(m: &Module) -> Result<String, String> {
     let mut lbl_counter: u32 = 1;
     for (def_idx, body) in m.funcs.iter().enumerate() {
         let func_idx = (m.imports.len() + def_idx) as u32;
-        emit_function(&mut asm, m, func_idx, body, &mut lbl_counter)?;
+        let mut body_asm = String::new();
+        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter)?;
+        if std::env::var_os("PS2CC_NO_PEEPHOLE").is_some() {
+            asm.push_str(&body_asm);
+        } else {
+            asm.push_str(&crate::peephole::optimize(&body_asm));
+        }
     }
 
     // Emit active data segments initializer
@@ -326,7 +407,7 @@ fn fmt_bp(off: i32) -> String {
 }
 
 /// Emits popping the `i32` base address from the 8086 stack, validating
-/// `u32(base) + offset + access_bytes <= 65536`, loading `ES = [__mem_seg]`,
+/// `u32(base) + offset + access_bytes <= 65536` (ES already holds linear memory),
 /// and setting `BX = base_lo + offset`.
 fn emit_mem_addr(asm: &mut String, offset: u32, access_bytes: u32, lbl: &mut u32) {
     writeln!(asm, "    pop  bx").unwrap();
@@ -337,26 +418,22 @@ fn emit_mem_addr(asm: &mut String, offset: u32, access_bytes: u32, lbl: &mut u32
     }
     let max_base = 65536u32 - access_bytes - offset;
     let ok_l = fresh_lbl(lbl);
-    let trap_l = fresh_lbl(lbl);
     writeln!(asm, "    test dx, dx").unwrap();
-    writeln!(asm, "    jnz  .L{trap_l}").unwrap();
     if max_base < 0xFFFF {
+        let trap_l = fresh_lbl(lbl);
+        writeln!(asm, "    jnz  .L{trap_l}").unwrap();
         writeln!(asm, "    cmp  bx, 0x{:04X}", max_base).unwrap();
         writeln!(asm, "    jbe  .L{ok_l}").unwrap();
         writeln!(asm, ".L{trap_l}:").unwrap();
-        writeln!(asm, "    jmp  near __trap").unwrap();
-        writeln!(asm, ".L{ok_l}:").unwrap();
     } else {
         // max_base == 0xFFFF (1-byte access at offset 0): any 16-bit BX is valid when DX == 0!
-        writeln!(asm, "    jmp  short .L{ok_l}").unwrap();
-        writeln!(asm, ".L{trap_l}:").unwrap();
-        writeln!(asm, "    jmp  near __trap").unwrap();
-        writeln!(asm, ".L{ok_l}:").unwrap();
+        writeln!(asm, "    jz   .L{ok_l}").unwrap();
     }
+    writeln!(asm, "    jmp  near __trap").unwrap();
+    writeln!(asm, ".L{ok_l}:").unwrap();
     if offset != 0 {
         writeln!(asm, "    add  bx, 0x{:04X}", offset as u16).unwrap();
     }
-    writeln!(asm, "    mov  es, [__mem_seg]").unwrap();
 }
 
 fn emit_pop_tmp64_b_a(asm: &mut String) {
@@ -382,6 +459,15 @@ fn emit_push_tmp64_a(asm: &mut String) {
     writeln!(asm, "    push word [__tmp64_a+4]").unwrap();
     writeln!(asm, "    push word [__tmp64_a+2]").unwrap();
     writeln!(asm, "    push word [__tmp64_a+0]").unwrap();
+}
+
+fn emit_cmp32_or_fuse(asm: &mut String, kind: Cmp32Kind, fuse: bool, fused: &mut Option<Cond>, lbl: &mut u32) {
+    if fuse {
+        writeln!(asm, "    pop  bx\n    pop  cx\n    pop  ax\n    pop  dx").unwrap();
+        *fused = Some(Cond::Cmp(kind));
+    } else {
+        emit_cmp32(asm, kind, lbl);
+    }
 }
 
 fn emit_cmp32(asm: &mut String, kind: Cmp32Kind, lbl: &mut u32) {
@@ -600,8 +686,10 @@ fn emit_function(
         unreachable: false,
     }];
 
-    for instr in &body.instructions {
+    let mut fused: Option<Cond> = None;
+    for (pc, instr) in body.instructions.iter().enumerate() {
         let is_unreach = ctrl.last().map_or(true, |f| f.unreachable);
+        let next_branches = !is_unreach && matches!(body.instructions.get(pc + 1), Some(Instr::BrIf(_) | Instr::If(_)));
 
         match instr {
             Instr::Block(bt) => {
@@ -639,12 +727,17 @@ fn emit_function(
                 let end_l = fresh_lbl(lbl);
                 if !is_unreach {
                     pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                    writeln!(asm, "    pop  ax").unwrap();
-                    writeln!(asm, "    pop  dx").unwrap();
-                    writeln!(asm, "    or   ax, dx").unwrap();
-                    // Use JNZ over near JMP so branch targets >127 bytes away always assemble cleanly on 8086!
+                    let cond = match fused.take() {
+                        Some(c) => c,
+                        None => {
+                            writeln!(asm, "    pop  ax").unwrap();
+                            writeln!(asm, "    pop  dx").unwrap();
+                            Cond::Nez
+                        }
+                    };
+                    // Short jump over a near JMP so else-targets >127 bytes away always assemble on 8086.
                     let skip_l = fresh_lbl(lbl);
-                    writeln!(asm, "    jnz  .L{skip_l}").unwrap();
+                    emit_cond_false_jump(asm, cond.inverse(), skip_l, lbl);
                     writeln!(asm, "    jmp  near .L{else_l}").unwrap();
                     writeln!(asm, ".L{skip_l}:").unwrap();
                 }
@@ -739,10 +832,15 @@ fn emit_function(
                 let cur_words = stack_words(&val_stack);
                 let target = target_frame(&ctrl, depth, func_idx)?;
                 let skip_l = fresh_lbl(lbl);
-                writeln!(asm, "    pop  ax").unwrap();
-                writeln!(asm, "    pop  dx").unwrap();
-                writeln!(asm, "    or   ax, dx").unwrap();
-                writeln!(asm, "    jz   .L{skip_l}").unwrap();
+                let cond = match fused.take() {
+                    Some(c) => c,
+                    None => {
+                        writeln!(asm, "    pop  ax").unwrap();
+                        writeln!(asm, "    pop  dx").unwrap();
+                        Cond::Nez
+                    }
+                };
+                emit_cond_false_jump(asm, cond, skip_l, lbl);
                 emit_stack_unwind(
                     asm,
                     cur_words,
@@ -1294,6 +1392,12 @@ fn emit_function(
             }
 
             // ---- 32-bit Comparisons ----
+            Instr::I32Eqz if next_branches => {
+                pop_ty(&mut val_stack, ValType::I32, func_idx)?;
+                writeln!(asm, "    pop  ax\n    pop  dx").unwrap();
+                fused = Some(Cond::Eqz);
+                val_stack.push(ValType::I32);
+            }
             Instr::I32Eqz => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 let done_l = fresh_lbl(lbl);
@@ -1312,61 +1416,61 @@ fn emit_function(
             Instr::I32Eq => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::Eq, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::Eq, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32Ne => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::Ne, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::Ne, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32LtS => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::LtS, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::LtS, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32LtU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::LtU, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::LtU, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32GtS => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::GtS, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::GtS, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32GtU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::GtU, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::GtU, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32LeS => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::LeS, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::LeS, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32LeU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::LeU, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::LeU, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32GeS => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::GeS, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::GeS, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
             Instr::I32GeU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_cmp32(asm, Cmp32Kind::GeU, lbl);
+                emit_cmp32_or_fuse(asm, Cmp32Kind::GeU, next_branches, &mut fused, lbl);
                 val_stack.push(ValType::I32);
             }
 
@@ -1530,25 +1634,19 @@ fn emit_function(
             Instr::I32Shl => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                let lp = fresh_lbl(lbl);
-                let dn = fresh_lbl(lbl);
-                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    and  cl, 31\n    jz   .L{dn}\n.L{lp}:\n    shl  ax, 1\n    rcl  dx, 1\n    dec  cl\n    jnz  .L{lp}\n.L{dn}:\n    push dx\n    push ax").unwrap();
+                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_shl32\n    push dx\n    push ax").unwrap();
                 val_stack.push(ValType::I32);
             }
             Instr::I32ShrS => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                let lp = fresh_lbl(lbl);
-                let dn = fresh_lbl(lbl);
-                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    and  cl, 31\n    jz   .L{dn}\n.L{lp}:\n    sar  dx, 1\n    rcr  ax, 1\n    dec  cl\n    jnz  .L{lp}\n.L{dn}:\n    push dx\n    push ax").unwrap();
+                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_shrs32\n    push dx\n    push ax").unwrap();
                 val_stack.push(ValType::I32);
             }
             Instr::I32ShrU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                let lp = fresh_lbl(lbl);
-                let dn = fresh_lbl(lbl);
-                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    and  cl, 31\n    jz   .L{dn}\n.L{lp}:\n    shr  dx, 1\n    rcr  ax, 1\n    dec  cl\n    jnz  .L{lp}\n.L{dn}:\n    push dx\n    push ax").unwrap();
+                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_shru32\n    push dx\n    push ax").unwrap();
                 val_stack.push(ValType::I32);
             }
             Instr::I32Rotl => {

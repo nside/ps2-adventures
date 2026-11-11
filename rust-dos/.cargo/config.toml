@@ -3,6 +3,7 @@ target = "wasm32v1-none"
 
 [target.wasm32v1-none]
 rustflags = [
+    "-C", "target-feature=+bulk-memory",
     "-C", "link-arg=-zstack-size=16384",
     "-C", "link-arg=--initial-memory=65536",
     "-C", "link-arg=--max-memory=65536",

@@ -4,6 +4,7 @@ members = [
     "ps2-sdk",
     "bins/rusthi",
     "bins/fire",
+    "bins/selftest",
 ]
 
 [profile.release]

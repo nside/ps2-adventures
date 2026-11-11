@@ -44,10 +44,10 @@ entry:
     call __init_data
     push cs
     pop  ds
-    push cs
-    pop  es
 
-    ; Run exported _start() and exit cleanly on return.
+    ; Run exported _start() and exit cleanly on return. Compiled code keeps
+    ; ES = linear memory throughout; helpers that change ES restore it.
+    mov  es, [__mem_seg]
     call __entry_start
     push cs
     pop  ds
@@ -119,6 +119,7 @@ __rt_udivrem32:
     jnz  .nz
     jmp  near __trap
 .nz:
+    jcxz .div16
     xor  si, si                 ; rem_lo = 0
     xor  di, di                 ; rem_hi = 0
     push bp
@@ -141,6 +142,19 @@ __rt_udivrem32:
     dec  bp
     jnz  .bit
     pop  bp
+    ret
+.div16:                         ; 16-bit divisor: two hardware DIVs
+    mov  di, ax
+    mov  ax, dx
+    xor  dx, dx
+    div  bx                     ; AX = q_hi, DX = partial remainder
+    mov  cx, ax
+    mov  ax, di
+    div  bx                     ; AX = q_lo, DX = remainder
+    mov  si, dx
+    xor  di, di
+    mov  dx, cx
+    xor  cx, cx
     ret
 
 ; __rt_sdiv32: signed (DX:AX) / (CX:BX) -> quotient DX:AX.
@@ -265,36 +279,67 @@ __rt_popcnt32:                  ; DX:AX -> AX = bit count, DX = 0
     xor  dx, dx
     ret
 
-__rt_shl32:                     ; DX:AX << (CL & 31) -> DX:AX
+__rt_shl32:                     ; DX:AX << (CL & 31) -> DX:AX, clobbers BX
     and  cl, 31
     jz   .done
-.lp:
-    shl  ax, 1
-    rcl  dx, 1
-    dec  cl
-    jnz  .lp
+    cmp  cl, 16
+    jb   .small
+    mov  dx, ax
+    xor  ax, ax
+    sub  cl, 16
+    shl  dx, cl
+    ret
+.small:
+    mov  bx, ax
+    shl  dx, cl
+    shl  ax, cl
+    neg  cl
+    add  cl, 16
+    shr  bx, cl
+    or   dx, bx
 .done:
     ret
 
-__rt_shru32:                    ; unsigned DX:AX >> (CL & 31) -> DX:AX
+__rt_shru32:                    ; unsigned DX:AX >> (CL & 31) -> DX:AX, clobbers BX
     and  cl, 31
     jz   .done
-.lp:
-    shr  dx, 1
-    rcr  ax, 1
-    dec  cl
-    jnz  .lp
+    cmp  cl, 16
+    jb   .small
+    mov  ax, dx
+    xor  dx, dx
+    sub  cl, 16
+    shr  ax, cl
+    ret
+.small:
+    mov  bx, dx
+    shr  ax, cl
+    shr  dx, cl
+    neg  cl
+    add  cl, 16
+    shl  bx, cl
+    or   ax, bx
 .done:
     ret
 
-__rt_shrs32:                    ; signed DX:AX >> (CL & 31) -> DX:AX
+__rt_shrs32:                    ; signed DX:AX >> (CL & 31) -> DX:AX, clobbers BX
     and  cl, 31
     jz   .done
-.lp:
-    sar  dx, 1
-    rcr  ax, 1
-    dec  cl
-    jnz  .lp
+    cmp  cl, 16
+    jb   .small
+    mov  ax, dx
+    sub  cl, 16
+    sar  ax, cl
+    mov  cl, 15
+    sar  dx, cl
+    ret
+.small:
+    mov  bx, dx
+    shr  ax, cl
+    sar  dx, cl
+    neg  cl
+    add  cl, 16
+    shl  bx, cl
+    or   ax, bx
 .done:
     ret
 
@@ -346,16 +391,27 @@ __rt_mul64:                     ; __tmp64_a * __tmp64_b -> __tmp64_a
     ja   .next_i
     mov  ax, [__tmp64_a+si]
     mul  word [__tmp64_b+di]    ; DX:AX = a[i] * b[j]
-    add  [__tmp64_q+bx], ax
-    cmp  bx, 6
-    jae  .no_hi
-    adc  [__tmp64_q+bx+2], dx
-    cmp  bx, 4
-    jae  .no_hi
-    adc  word [__tmp64_q+bx+4], 0
+    cmp  bx, 4                  ; pick the carry chain first: CMP would break it
+    ja   .p6
+    je   .p4
     cmp  bx, 2
-    jae  .no_hi
-    adc  word [__tmp64_q+bx+6], 0
+    je   .p2
+    add  [__tmp64_q+0], ax
+    adc  [__tmp64_q+2], dx
+    adc  word [__tmp64_q+4], 0
+    adc  word [__tmp64_q+6], 0
+    jmp  short .no_hi
+.p2:
+    add  [__tmp64_q+2], ax
+    adc  [__tmp64_q+4], dx
+    adc  word [__tmp64_q+6], 0
+    jmp  short .no_hi
+.p4:
+    add  [__tmp64_q+4], ax
+    adc  [__tmp64_q+6], dx
+    jmp  short .no_hi
+.p6:
+    add  [__tmp64_q+6], ax
 .no_hi:
     add  di, 2
     jmp  .inner
@@ -864,6 +920,49 @@ pub fn emit_ps2_import(name: &str) -> Option<&'static str> {
     jnc  .done
     movsb
 .done:
+    pop  es
+    pop  ds
+    pop  di
+    pop  si
+    pop  bp
+    ret
+"#,
+        // fn blit_x4(dst_off: i32, src_ptr: *const u8, w: i32, h: i32)
+        // [bp+16]=dst_off, [bp+12]=src_ptr, [bp+8]=w, [bp+4]=h. Each source byte
+        // becomes a 4x4 block in A000h; rows are 320 bytes apart.
+        "blit_x4" => r#"__imp_ps2_blit_x4:
+    push bp
+    mov  bp, sp
+    push si
+    push di
+    push ds
+    push es
+    mov  ax, 0xA000
+    mov  es, ax
+    mov  di, [bp+16]
+    mov  si, [bp+12]
+    mov  ds, [cs:__mem_seg]
+    mov  dx, [bp+4]
+.row:
+    mov  bx, 4
+.line:
+    push si
+    push di
+    mov  cx, [bp+8]
+.px:
+    lodsb
+    mov  ah, al
+    stosw
+    stosw
+    loop .px
+    pop  di
+    pop  si
+    add  di, 320
+    dec  bx
+    jnz  .line
+    add  si, [bp+8]
+    dec  dx
+    jnz  .row
     pop  es
     pop  ds
     pop  di

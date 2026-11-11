@@ -215,6 +215,11 @@ impl Client {
         Ok(advanced(a, b) && advanced(b, c))
     }
 
+    /// Segment of the running program's PSP (INT 21h AH=62h).
+    pub fn current_psp(&mut self) -> Result<u16> {
+        Ok(self.int(0x21, &Regs { ax: 0x6200, ..Default::default() }, true)?.bx)
+    }
+
     /// Types a command line at the DOS prompt and waits for DOS to come back
     /// to console input. With `capture`, output is redirected to a file and
     /// returned from there; otherwise the screen text is returned.
@@ -244,16 +249,19 @@ impl Client {
             ));
         }
 
+        let shell_psp = self.current_psp()?;
         let start = Instant::now();
         let deadline = start + timeout;
         self.type_text(&format!("{line}\n"), Duration::from_secs(10))?;
 
         // Wait for DOS to consume the line, then for it to return to input.
+        // DOS also fires its idle hook inside a running program's console
+        // output calls, so idle alone does not mean the shell is back.
         let mut finished = false;
         while Instant::now() < deadline {
             if self.keyboard_empty()? {
                 std::thread::sleep(Duration::from_millis(60));
-                if self.dos_idle()? && self.keyboard_empty()? {
+                if self.dos_idle()? && self.keyboard_empty()? && self.current_psp()? == shell_psp {
                     finished = true;
                     break;
                 }
