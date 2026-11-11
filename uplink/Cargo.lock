@@ -194,6 +194,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps2-cc"
+version = "0.1.0"
+
+[[package]]
 name = "ps2-link"
 version = "0.1.0"
 dependencies = [

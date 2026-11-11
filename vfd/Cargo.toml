@@ -1,0 +1,11 @@
+[package]
+name = "ps2-vfd"
+version = "0.1.0"
+edition = "2021"
+description = "Virtual Floppy Drive (A:) over COM1 daemon and CLI for the IBM PS/2 Model 25"
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+ps2-link = { path = "../uplink/ps2-link" }

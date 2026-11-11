@@ -4,6 +4,8 @@
 /logs/
 /screen.png
 /uplink/target/
+/vfd/target/
+/rust-dos/target/
 /vm/*.img
 /backup/*
 !/backup/.gitkeep

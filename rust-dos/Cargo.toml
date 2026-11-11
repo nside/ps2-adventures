@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "ps2-sdk",
+    "bins/rusthi",
+    "bins/fire",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
