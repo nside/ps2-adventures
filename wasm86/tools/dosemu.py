@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Minimal DOS .COM harness on Unicorn for testing wasm86 output off-hardware.
 
-Usage: dosemu.py FILE.COM [--max N] [--keys STR] [--trace] [--profile FILE] [--vram-png FILE]
+Usage: dosemu.py FILE.COM [ARGS...] [--max N] [--keys STR [--key-ticks N]] [--scan TICK:CODE,...]
+                 [--trace] [--profile FILE] [--vram-png FILE] [--text-screen]
 
 Emulates only the DOS and BIOS services the wasm86 runtime uses. Program output
 goes to stdout, diagnostics to stderr. Exits with the program's DOS exit code,
@@ -18,9 +19,15 @@ MEM_TOP = 0xA000  # paragraphs (640 KB)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("com")
+ap.add_argument("cmdline", nargs="*", help="command tail, as typed after the program name")
 ap.add_argument("--max", type=int, default=200_000_000)
 ap.add_argument("--trace", action="store_true")
 ap.add_argument("--keys", default="")
+ap.add_argument("--key-ticks", type=int, default=0,
+                help="release one queued key every N timer ticks instead of all at once")
+ap.add_argument("--text-screen", action="store_true", help="print the 80x25 text screen at the end")
+ap.add_argument("--scan", default="",
+                help="port 60h scan codes as TICK:CODE pairs (hex code), e.g. 40:1e,42:9e,90:01")
 ap.add_argument("--profile", help="write per-IP execution counts here")
 ap.add_argument("--vram-png", help="write the mode 13h screen here at the end")
 args = ap.parse_args()
@@ -30,6 +37,10 @@ uc.mem_map(0, 0x110000)
 img = open(args.com, "rb").read()
 uc.mem_write(PSP * 16 + 0x100, img)
 uc.mem_write(PSP * 16, b"\xCD\x20")
+tail = (" " + " ".join(args.cmdline)).encode() if args.cmdline else b""
+uc.mem_write(PSP * 16 + 0x80, bytes([len(tail)]) + tail + b"\r")
+scans = sorted((int(t), int(c, 16)) for t, c in (e.split(":") for e in args.scan.split(",") if e))
+files = {}
 # BDA tick counter
 uc.mem_write(0x46C, b"\x00\x00\x00\x00")
 
@@ -40,6 +51,7 @@ for r, v in ((UC_X86_REG_CS, PSP), (UC_X86_REG_DS, PSP), (UC_X86_REG_ES, PSP),
 next_free = PSP + 0x1000
 out = bytearray()
 keys = list(args.keys.encode())
+key_ready_tick = args.key_ticks
 exit_code = None
 steps = 0
 
@@ -68,6 +80,37 @@ def set_zf_frame(z):
 def do_iret():
     # Unicorn's INTR hook runs in place of the IVT dispatch; IP is already past INT.
     pass
+
+
+def ticks():
+    return int.from_bytes(uc.mem_read(0x46C, 4), "little")
+
+
+def key_ready():
+    return bool(keys) and ticks() >= key_ready_tick
+
+
+SCANCODES = {0x1B: 0x01, 0x0D: 0x1C, 0x20: 0x39, 0x08: 0x0E}
+SCANCODES.update({ord(c): 0x02 + i for i, c in enumerate("1234567890")})
+for row, first in (("qwertyuiop", 0x10), ("asdfghjkl", 0x1E), ("zxcvbnm", 0x2C)):
+    SCANCODES.update({ord(c): first + i for i, c in enumerate(row)})
+
+
+def key_word(ascii):
+    return SCANCODES.get(ascii | 0x20 if 0x41 <= ascii <= 0x5A else ascii, 0) << 8 | ascii
+
+
+def take_key():
+    global key_ready_tick
+    key_ready_tick = ticks() + args.key_ticks
+    return key_word(keys.pop(0))
+
+
+def read_asciiz(a):
+    b = bytearray()
+    while (c := uc.mem_read(a + len(b), 1)[0]) != 0:
+        b.append(c)
+    return b.decode("latin-1")
 
 
 def hook_intr(uc, intno, _):
@@ -100,6 +143,35 @@ def hook_intr(uc, intno, _):
             w(UC_X86_REG_AX, 0x1E03)
             w(UC_X86_REG_BX, 0)
             w(UC_X86_REG_CX, 0)
+        elif ah == 0x3D:
+            path = read_asciiz(r(UC_X86_REG_DS) * 16 + r(UC_X86_REG_DX))
+            try:
+                data = open(path, "rb").read()
+            except OSError:
+                w(UC_X86_REG_AX, 2)
+                set_cf(True)
+            else:
+                handle = 5 + len(files)
+                files[handle] = [data, 0]
+                w(UC_X86_REG_AX, handle)
+                set_cf(False)
+        elif ah == 0x3F:
+            f = files.get(r(UC_X86_REG_BX))
+            if f is None:
+                w(UC_X86_REG_AX, 6)
+                set_cf(True)
+            else:
+                data, pos = f
+                chunk = data[pos:pos + r(UC_X86_REG_CX)]
+                uc.mem_write(r(UC_X86_REG_DS) * 16 + r(UC_X86_REG_DX), chunk)
+                f[1] = pos + len(chunk)
+                w(UC_X86_REG_AX, len(chunk))
+                set_cf(False)
+        elif ah == 0x3E:
+            ok = files.pop(r(UC_X86_REG_BX), None) is not None
+            if not ok:
+                w(UC_X86_REG_AX, 6)
+            set_cf(not ok)
         elif ah == 0x4C:
             exit_code = r(UC_X86_REG_AL)
             uc.emu_stop()
@@ -116,11 +188,10 @@ def hook_intr(uc, intno, _):
         w(UC_X86_REG_AX, 640)
     elif intno == 0x16:
         if ah in (0x00, 0x10):
-            k = keys.pop(0) if keys else 0x1B
-            w(UC_X86_REG_AX, k)
+            w(UC_X86_REG_AX, take_key() if keys else 0x1B)
         elif ah in (0x01, 0x11):
-            if keys:
-                w(UC_X86_REG_AX, keys[0])
+            if key_ready():
+                w(UC_X86_REG_AX, key_word(keys[0]))
                 set_zf_frame(False)
             else:
                 set_zf_frame(True)
@@ -134,7 +205,10 @@ def hook_intr(uc, intno, _):
 
 uc.hook_add(UC_HOOK_INTR, hook_intr)
 
-port_state = {"retrace": 0, "dac_w": 0, "dac_i": 0}
+# About an 8 MHz 8086: ~800K instructions a second, 18.2 ticks a second.
+TICK_STEPS = 44000
+FRAME_STEPS = TICK_STEPS * 182 // 700
+port_state = {"dac_w": 0, "dac_i": 0}
 palette = [(i, i, i) for i in range(256)]
 dac = []
 
@@ -142,8 +216,11 @@ dac = []
 def hook_in(uc, port, size, _):
     if port == 0x3DA:
         port_state["reads"] = port_state.get("reads", 0) + 1
-        port_state["retrace"] ^= 0x08
-        return port_state["retrace"]
+        # 70 Hz frames against the 18.2 Hz tick; retrace is the last tenth.
+        return 0x08 if steps % FRAME_STEPS >= FRAME_STEPS * 9 // 10 else 0
+    if port == 0x60:
+        now = ticks()
+        return next((c for t, c in reversed(scans) if t <= now), 0)
     return 0
 
 
@@ -176,7 +253,7 @@ def hook_code(uc, addr, size, _):
         last.pop(0)
     if args.trace:
         print(f"{addr - PSP*16:04X}", file=sys.stderr)
-    if steps % 4096 == 0:
+    if steps % TICK_STEPS == 0:
         t = int.from_bytes(uc.mem_read(0x46C, 4), "little") + 1
         uc.mem_write(0x46C, t.to_bytes(4, "little"))
 
@@ -194,6 +271,12 @@ print(f"\n[exit={exit_code} steps={steps} cs:ip={r(UC_X86_REG_CS):04X}:{r(UC_X86
 print(f"[3DAh reads={port_state.get('reads', 0)}]", file=sys.stderr)
 if exit_code is None:
     print("[last IPs] " + " ".join(f"{a - PSP*16:04X}" for a in last[-24:]), file=sys.stderr)
+
+if args.text_screen:
+    text = uc.mem_read(0xB8000, 80 * 25 * 2)
+    for row in range(25):
+        line = bytes(text[(row * 80 + col) * 2] or 0x20 for col in range(80))
+        print(line.decode("cp437").rstrip(), file=sys.stderr)
 
 if args.vram_png:
     import zlib, struct

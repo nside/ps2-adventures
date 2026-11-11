@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "chip8"
+version = "0.1.0"
+dependencies = [
+ "chip8_core",
+ "wasm86-sdk",
+]
+
+[[package]]
+name = "chip8_core"
+version = "0.4.0"
+dependencies = [
+ "nanorand",
+]
+
+[[package]]
 name = "fire"
 version = "0.1.0"
 dependencies = [
@@ -17,7 +32,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorand"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a51313c5820b0b02bd422f4b44776fbf47961755c74ce64afc73bfad10226c3"
+
+[[package]]
 name = "selftest"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
+name = "snake"
 version = "0.1.0"
 dependencies = [
  "wasm86-sdk",

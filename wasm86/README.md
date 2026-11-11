@@ -75,14 +75,38 @@ Without the SDK, declare the host functions yourself (see [docs/abi.md](docs/abi
 **Read the generated assembly**: add `-S out.asm`. Use `-S` alone to skip NASM.
 
 **Compile an existing `.wasm` module**: `wasm86 prog.wasm -o PROG.COM`. It
-must have been linked with the flags in `wasm86::RUSTC_CODEGEN_FLAGS`.
+must have been linked with the flags from `wasm86::rustc_codegen_flags`.
+
+**Give the Rust stack more room** when a program traps at startup with deep or
+large stack frames: `--stack-size 32768`, or in `Cargo.toml`:
+
+```toml
+[package.metadata.wasm86]
+stack-size = 32768
+```
+
+The stack and statics share the 64 KB linear memory, so a bigger stack leaves
+less for everything else.
+
+**Use `alloc`** (`Box`, `Vec`, `format!`) by declaring a heap:
+
+```rust
+extern crate alloc;
+
+#[global_allocator]
+static HEAP: wasm86_sdk::heap::BumpHeap<{ 16 * 1024 }> = wasm86_sdk::heap::BumpHeap::new();
+```
+
+`BumpHeap` reclaims memory only when every allocation has been freed, so it
+suits programs that allocate up front.
 
 **Investigate a suspected miscompile**: rebuild with `--no-peephole`. If the
 program then behaves, the optimizer is at fault; otherwise reduce the program
 and compare `-S` output. `tools/dosemu.py` runs a `.COM` under
 [Unicorn](https://www.unicorn-engine.org/) with just enough DOS and BIOS to
-trace it (`--trace`), count instructions per address (`--profile`), or save the
-mode `13h` screen (`--vram-png`).
+trace it (`--trace`), count instructions per address (`--profile`), save the
+mode `13h` screen (`--vram-png`), or feed it keys (`--keys`, `--scan`) and a
+command line.
 
 **Use a specific tool**: set `NASM`, `CARGO` or `RUSTC`.
 
@@ -92,10 +116,11 @@ mode `13h` screen (`--vram-png`).
 |---|---|
 | CPU | 8086/8088 instructions only; no FPU |
 | Program image | 65,024 bytes (the DOS `.COM` limit) |
-| Linear memory | One 64 KB WebAssembly page: statics, heap, and a 16 KB Rust stack |
+| Linear memory | One 64 KB WebAssembly page: statics, heap, and a 16 KB Rust stack (configurable) |
 | RAM needed | The image size plus 72 KB of free conventional memory |
 | Floating point | Rejected at compile time; use `wasm86_sdk::fixed::Fix16` |
-| `std`, `alloc` | Not available; there is no global allocator |
+| `std` | Not available |
+| `alloc` | Available with a `#[global_allocator]` such as `wasm86_sdk::heap::BumpHeap` |
 | Imports | Only the `wasm86` host functions |
 | Panics | Print the message in text mode and exit with code 255 |
 | Traps (out-of-bounds access, `unreachable`, divide by zero) | Print a message and exit with code 255 |
@@ -113,6 +138,8 @@ about 0.5 frames per second on an 8 MHz 8086.
 | `hello` | Console output and keyboard input |
 | `sysinfo` | DOS and BIOS queries, 64-bit math, `Fix16` |
 | `fire` | Mode `13h` graphics, palette, timing |
+| `snake` | A text-mode game: keyboard, timing, PC speaker |
+| `chip8` | The [`chip8_core`](https://crates.io/crates/chip8_core) crate from crates.io as a DOS CHIP-8 emulator: `alloc`, file I/O, command line, port `60h` keyboard |
 | `selftest` | Hashes of integer operations, compared with a native run by the test suite |
 
 ```sh

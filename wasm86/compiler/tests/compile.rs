@@ -12,7 +12,7 @@ use wasm86::{Error, Options, Toolchain};
 #[path = "../../examples/selftest/src/checks.rs"]
 mod checks;
 
-const EXAMPLES: [&str; 4] = ["hello", "sysinfo", "fire", "selftest"];
+const EXAMPLES: [&str; 6] = ["hello", "sysinfo", "fire", "snake", "chip8", "selftest"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -33,7 +33,7 @@ fn no_peephole() -> Options {
 fn build_example(name: &str, options: &Options, out: &Path) -> usize {
     let tools = Toolchain::detect();
     let manifest = root().join("examples").join(name).join("Cargo.toml");
-    let (path, wasm) = wasm86::build_cargo_bin(&manifest, None, &tools).unwrap();
+    let (path, wasm) = wasm86::build_cargo_bin(&manifest, &Default::default(), &tools).unwrap();
     assert!(path.ends_with(format!("{name}.wasm")), "{}", path.display());
     let asm = wasm86::translate(&wasm, options).unwrap();
     wasm86::assemble(&asm, out, &tools).unwrap()
@@ -43,7 +43,7 @@ fn build_source(test: &str, source: &str) -> Result<String, Error> {
     let tools = Toolchain::detect();
     let rs = out_dir(test).join("main.rs");
     std::fs::write(&rs, source).unwrap();
-    let wasm = wasm86::build_rs_file(&rs, None, &tools)?;
+    let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools)?;
     wasm86::translate(&wasm, &Options::default())
 }
 

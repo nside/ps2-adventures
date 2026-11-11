@@ -1,0 +1,13 @@
+[package]
+name = "chip8"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasm86-sdk.workspace = true
+chip8_core = { version = "0.4", default-features = false }
+
+[package.metadata.wasm86]
+# chip8_core builds its 12 KB machine through stack temporaries.
+stack-size = 32768

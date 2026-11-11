@@ -55,4 +55,12 @@ extern "C" {
     pub fn dos_version() -> i32;
     /// Returns conventional memory in KB (`INT 12h`).
     pub fn mem_kb() -> i32;
+    /// Copies up to `cap` bytes of the command tail to `ptr`; returns the count.
+    pub fn cmdline(ptr: *mut u8, cap: i32) -> i32;
+    /// Opens the NUL-terminated `path` for reading; returns a handle or a negated DOS error.
+    pub fn file_open(path: *const u8) -> i32;
+    /// Reads up to `len` bytes into `ptr`; returns the count or a negated DOS error.
+    pub fn file_read(handle: i32, ptr: *mut u8, len: i32) -> i32;
+    /// Closes a file handle.
+    pub fn file_close(handle: i32);
 }

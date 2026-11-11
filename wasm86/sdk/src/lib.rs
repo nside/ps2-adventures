@@ -32,6 +32,7 @@ pub mod console;
 pub mod dos;
 pub mod far;
 pub mod fixed;
+pub mod heap;
 pub mod keyboard;
 pub mod port;
 pub mod process;

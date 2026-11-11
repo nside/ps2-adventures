@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use wasm86::{Options, Toolchain};
+use wasm86::{BuildOptions, Options, Toolchain};
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -18,6 +18,8 @@ Options:
   -o, --out <FILE>        Write the .COM executable to FILE
   -S, --emit-asm <FILE>   Write the generated NASM source to FILE
       --bin <NAME>        Binary to build when the package has several
+      --stack-size <N>    Rust stack size in bytes (default 16384, or the package's
+                          [package.metadata.wasm86] stack-size)
       --sdk-rlib <FILE>   libwasm86_sdk.rlib to link when INPUT is a .rs file
       --no-peephole       Disable the peephole optimizer
   -q, --quiet             Print nothing on success
@@ -36,6 +38,7 @@ struct Args {
     out: Option<PathBuf>,
     emit_asm: Option<PathBuf>,
     bin: Option<String>,
+    stack_size: Option<u32>,
     sdk_rlib: Option<PathBuf>,
     no_peephole: bool,
     quiet: bool,
@@ -69,6 +72,10 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "-o" | "--out" => args.out = Some(value(&flag)?.into()),
             "-S" | "--emit-asm" => args.emit_asm = Some(value(&flag)?.into()),
             "--bin" => args.bin = Some(value(&flag)?),
+            "--stack-size" => {
+                let v = value(&flag)?;
+                args.stack_size = Some(v.parse().map_err(|_| format!("bad --stack-size `{v}`"))?);
+            }
             "--sdk-rlib" => args.sdk_rlib = Some(value(&flag)?.into()),
             "--no-peephole" => args.no_peephole = true,
             "-q" | "--quiet" => args.quiet = true,
@@ -89,6 +96,9 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
 }
 
 fn load_wasm(input: &Path, args: &Args, tools: &Toolchain) -> Result<Vec<u8>, BoxError> {
+    let mut build = BuildOptions::default();
+    build.bin = args.bin.clone();
+    build.stack_size = args.stack_size;
     let manifest = if input.is_dir() {
         Some(input.join("Cargo.toml"))
     } else if input.file_name().is_some_and(|n| n == "Cargo.toml") {
@@ -100,11 +110,11 @@ fn load_wasm(input: &Path, args: &Args, tools: &Toolchain) -> Result<Vec<u8>, Bo
         if !manifest.is_file() {
             return Err(format!("no Cargo.toml in {}", input.display()).into());
         }
-        return Ok(wasm86::build_cargo_bin(&manifest, args.bin.as_deref(), tools)?.1);
+        return Ok(wasm86::build_cargo_bin(&manifest, &build, tools)?.1);
     }
     match input.extension().and_then(|e| e.to_str()) {
         Some("wasm") => std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()).into()),
-        Some("rs") => Ok(wasm86::build_rs_file(input, args.sdk_rlib.as_deref(), tools)?),
+        Some("rs") => Ok(wasm86::build_rs_file(input, args.sdk_rlib.as_deref(), &build, tools)?),
         _ if !input.exists() => Err(format!("{}: no such file or directory", input.display()).into()),
         _ => {
             Err(format!("{}: expected a Cargo.toml, crate directory, .rs or .wasm file", input.display())

@@ -15,7 +15,7 @@
 //! use std::path::Path;
 //!
 //! let tools = wasm86::Toolchain::detect();
-//! let (_, wasm) = wasm86::build_cargo_bin(Path::new("hello/Cargo.toml"), None, &tools)?;
+//! let (_, wasm) = wasm86::build_cargo_bin(Path::new("hello/Cargo.toml"), &Default::default(), &tools)?;
 //! let asm = wasm86::translate(&wasm, &wasm86::Options::default())?;
 //! let size = wasm86::assemble(&asm, Path::new("HELLO.COM"), &tools)?;
 //! println!("{size} bytes");
@@ -41,14 +41,60 @@ pub const TARGET: &str = "wasm32v1-none";
 /// Largest `.COM` image DOS will load (64 KB minus the PSP and a small stack).
 pub const MAX_COM_SIZE: usize = 0xFE00;
 
+/// Default size of the Rust stack at the bottom of linear memory.
+pub const DEFAULT_STACK_SIZE: u32 = 16 * 1024;
+
 /// `rustc -C` flags every program must be built with: bulk-memory for
-/// `memcpy`/`memset`, a 16 KB shadow stack, and exactly one 64 KB memory page.
-pub const RUSTC_CODEGEN_FLAGS: &[&str] = &[
-    "target-feature=+bulk-memory",
-    "link-arg=-zstack-size=16384",
-    "link-arg=--initial-memory=65536",
-    "link-arg=--max-memory=65536",
-];
+/// `memcpy`/`memset`, the Rust stack size, and exactly one 64 KB memory page.
+pub fn rustc_codegen_flags(stack_size: u32) -> [String; 4] {
+    [
+        "target-feature=+bulk-memory".into(),
+        format!("link-arg=-zstack-size={stack_size}"),
+        "link-arg=--initial-memory=65536".into(),
+        "link-arg=--max-memory=65536".into(),
+    ]
+}
+
+/// Options for [`build_rs_file`] and [`build_cargo_bin`].
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct BuildOptions {
+    /// Binary to build when a package has several.
+    pub bin: Option<String>,
+    /// Rust stack size in bytes, a multiple of 16 below 60 KB. When unset, a
+    /// Cargo package's `[package.metadata.wasm86] stack-size` is used, else
+    /// [`DEFAULT_STACK_SIZE`].
+    pub stack_size: Option<u32>,
+}
+
+fn check_stack_size(size: u32) -> Result<u32, Error> {
+    if size == 0 || size % 16 != 0 || size >= 60 * 1024 {
+        return Err(Error::InvalidOption(format!(
+            "stack size {size} must be a non-zero multiple of 16 below 61440"
+        )));
+    }
+    Ok(size)
+}
+
+/// Reads `stack-size` from the `[package.metadata.wasm86]` table of a Cargo manifest.
+pub fn manifest_stack_size(manifest: &Path) -> Result<Option<u32>, Error> {
+    let text = std::fs::read_to_string(manifest).map_err(|e| io_err(manifest, e))?;
+    let mut in_table = false;
+    for line in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
+        if line.starts_with('[') {
+            in_table = line == "[package.metadata.wasm86]";
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_table) {
+            if key.trim() == "stack-size" {
+                let value = value.trim().replace('_', "");
+                let size = value.parse().map_err(|_| {
+                    Error::InvalidOption(format!("{}: bad stack-size `{value}`", manifest.display()))
+                })?;
+                return check_stack_size(size).map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// Errors produced while building, translating, or assembling a program.
 #[derive(Debug)]
@@ -81,6 +127,8 @@ pub enum Error {
     ArtifactNotFound(String),
     /// The WebAssembly module uses something the 8086 backend cannot express.
     Translate(String),
+    /// A build option is out of range.
+    InvalidOption(String),
     /// The assembled image exceeds [`MAX_COM_SIZE`].
     TooLarge {
         /// Size of the assembled image in bytes.
@@ -100,7 +148,7 @@ impl fmt::Display for Error {
                 f,
                 "the Rust toolchain lacks the {TARGET} target; install it with `rustup target add {TARGET}`"
             ),
-            Error::ArtifactNotFound(msg) => f.write_str(msg),
+            Error::ArtifactNotFound(msg) | Error::InvalidOption(msg) => f.write_str(msg),
             Error::Translate(msg) => f.write_str(msg),
             Error::TooLarge { size } => {
                 write!(f, ".COM image is {size} bytes; DOS loads at most {MAX_COM_SIZE} bytes")
@@ -199,15 +247,22 @@ pub fn assemble(asm_source: &str, out_com: &Path, tools: &Toolchain) -> Result<u
 ///
 /// `sdk_rlib` is passed as `--extern wasm86_sdk=...` so the file can
 /// `use wasm86_sdk`.
-pub fn build_rs_file(rs_path: &Path, sdk_rlib: Option<&Path>, tools: &Toolchain) -> Result<Vec<u8>, Error> {
+pub fn build_rs_file(
+    rs_path: &Path,
+    sdk_rlib: Option<&Path>,
+    options: &BuildOptions,
+    tools: &Toolchain,
+) -> Result<Vec<u8>, Error> {
+    let stack_size = check_stack_size(options.stack_size.unwrap_or(DEFAULT_STACK_SIZE))?;
     let tmp = TempDir::new("rs")?;
     let out_wasm = tmp.path().join("out.wasm");
 
     let mut cmd = Command::new(&tools.rustc);
     cmd.args(["--edition=2021", "--crate-type=bin", "--target", TARGET]);
     for flag in ["opt-level=z", "lto=fat", "panic=abort", "codegen-units=1", "strip=symbols"]
+        .map(String::from)
         .iter()
-        .chain(RUSTC_CODEGEN_FLAGS)
+        .chain(&rustc_codegen_flags(stack_size))
     {
         cmd.arg("-C").arg(flag);
     }
@@ -226,21 +281,24 @@ pub fn build_rs_file(rs_path: &Path, sdk_rlib: Option<&Path>, tools: &Toolchain)
 /// Builds a Cargo binary in release mode for [`TARGET`] and returns the path
 /// and contents of the `.wasm` file.
 ///
-/// `bin` selects the binary when the package has more than one. The required
-/// codegen flags are appended to any `RUSTFLAGS` already set.
+/// The required codegen flags are appended to any `RUSTFLAGS` already set.
 pub fn build_cargo_bin(
     manifest: &Path,
-    bin: Option<&str>,
+    options: &BuildOptions,
     tools: &Toolchain,
 ) -> Result<(PathBuf, Vec<u8>), Error> {
+    let stack_size = match options.stack_size {
+        Some(size) => check_stack_size(size)?,
+        None => manifest_stack_size(manifest)?.unwrap_or(DEFAULT_STACK_SIZE),
+    };
     let mut cmd = Command::new(&tools.cargo);
     cmd.args(["build", "--release", "--message-format=json-render-diagnostics", "--target", TARGET])
         .arg("--manifest-path")
         .arg(manifest);
-    if let Some(bin) = bin {
+    if let Some(bin) = &options.bin {
         cmd.args(["--bin", bin]);
     }
-    let flags = RUSTC_CODEGEN_FLAGS.iter().map(|f| format!("-C {f}")).collect::<Vec<_>>().join(" ");
+    let flags = rustc_codegen_flags(stack_size).map(|f| format!("-C {f}")).join(" ");
     let rustflags = match std::env::var("RUSTFLAGS") {
         Ok(prev) if !prev.trim().is_empty() => format!("{prev} {flags}"),
         _ => flags,

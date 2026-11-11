@@ -9,11 +9,11 @@ functions the runtime provides.
 |---|---|---|
 | Target | `wasm32v1-none` | WebAssembly 1.0 without post-MVP features the backend does not handle |
 | `-C target-feature` | `+bulk-memory` | `memcpy`/`memset` become `memory.copy`/`memory.fill` (`REP MOVSB`/`STOSB`) |
-| `-C link-arg` | `-zstack-size=16384` | 16 KB Rust stack, leaving room for statics |
+| `-C link-arg` | `-zstack-size=16384` | 16 KB Rust stack by default, leaving room for statics; set with `--stack-size` or `[package.metadata.wasm86] stack-size` |
 | `-C link-arg` | `--initial-memory=65536`, `--max-memory=65536` | Exactly one 64 KB page, which is one 8086 segment |
 
-`wasm86` adds these when it runs `cargo` or `rustc`. They are also exported as
-`wasm86::RUSTC_CODEGEN_FLAGS`.
+`wasm86` adds these when it runs `cargo` or `rustc`. They are also available
+from `wasm86::rustc_codegen_flags(stack_size)`.
 
 ## Memory layout
 
@@ -22,7 +22,7 @@ functions the runtime provides.
 | PSP | program, `0000h-00FFh` | DOS program segment prefix |
 | Image | program, from `0100h` | Startup code, runtime helpers, host functions, compiled functions, globals, data segment images |
 | Hardware stack | program, 8 KB after the image | Return addresses, WebAssembly operand stack, function frames |
-| Linear memory | separate 64 KB block from `INT 21h AH=48h` | WebAssembly memory: Rust stack (`0000h-3FFFh`), then statics |
+| Linear memory | separate 64 KB block from `INT 21h AH=48h` | WebAssembly memory: Rust stack (`0000h-3FFFh` by default), then statics |
 
 At startup the program shrinks its own memory block, allocates and zeroes the
 linear memory segment, copies the data segments into it, and calls `_start`.
@@ -84,6 +84,10 @@ Calling convention:
 | `speaker_off` | `()` | Speaker gate off |
 | `dos_version` | `() -> ver` | `INT 21h AH=30h`; returns `major << 8 \| minor` |
 | `mem_kb` | `() -> kb` | `INT 12h` |
+| `cmdline` | `(ptr, cap) -> len` | Copies up to `cap` bytes of the command tail at `PSP:81h` |
+| `file_open` | `(path) -> handle` | `INT 21h AX=3D00h` on a NUL-terminated path; returns the handle, or minus the DOS error code |
+| `file_read` | `(handle, ptr, len) -> n` | `INT 21h AH=3Fh`; returns the bytes read, or minus the DOS error code |
+| `file_close` | `(handle)` | `INT 21h AH=3Eh` |
 
 ## Traps
 

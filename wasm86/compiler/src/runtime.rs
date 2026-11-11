@@ -1179,6 +1179,90 @@ pub fn emit_import(name: &str) -> Option<&'static str> {
     ret
 "#
         }
+        // fn cmdline(ptr: *mut u8, cap: i32) -> i32  [bp+8]=ptr, [bp+4]=cap
+        // Copies the PSP command tail (CS:81h, length at CS:80h) into linear memory.
+        "cmdline" => {
+            r#"__imp_cmdline:
+    push bp
+    mov  bp, sp
+    push si
+    push di
+    xor  ch, ch
+    mov  cl, [0x80]
+    cmp  cx, [bp+4]
+    jbe  .fit
+    mov  cx, [bp+4]
+.fit:
+    mov  ax, cx
+    mov  si, 0x81
+    mov  di, [bp+8]
+    rep  movsb
+    xor  dx, dx
+    pop  di
+    pop  si
+    pop  bp
+    ret
+"#
+        }
+        // fn file_open(path: *const u8) -> i32  [bp+4]=ASCIIZ path; handle, or -(DOS error)
+        "file_open" => {
+            r#"__imp_file_open:
+    push bp
+    mov  bp, sp
+    push ds
+    mov  dx, [bp+4]
+    mov  ds, [cs:__mem_seg]
+    mov  ax, 0x3D00
+    int  0x21
+    pop  ds
+    jc   .err
+    xor  dx, dx
+    pop  bp
+    ret
+.err:
+    neg  ax
+    mov  dx, 0xFFFF
+    pop  bp
+    ret
+"#
+        }
+        // fn file_read(handle: i32, ptr: *mut u8, len: i32) -> i32
+        // [bp+12]=handle, [bp+8]=ptr, [bp+4]=len; bytes read, or -(DOS error)
+        "file_read" => {
+            r#"__imp_file_read:
+    push bp
+    mov  bp, sp
+    push ds
+    mov  bx, [bp+12]
+    mov  dx, [bp+8]
+    mov  cx, [bp+4]
+    mov  ds, [cs:__mem_seg]
+    mov  ah, 0x3F
+    int  0x21
+    pop  ds
+    jc   .err
+    xor  dx, dx
+    pop  bp
+    ret
+.err:
+    neg  ax
+    mov  dx, 0xFFFF
+    pop  bp
+    ret
+"#
+        }
+        // fn file_close(handle: i32)  [bp+4]=handle
+        "file_close" => {
+            r#"__imp_file_close:
+    push bp
+    mov  bp, sp
+    mov  bx, [bp+4]
+    mov  ah, 0x3E
+    int  0x21
+    pop  bp
+    ret
+"#
+        }
         _ => return None,
     })
 }

@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Compiler (`wasm86`)
+
+- Configurable Rust stack size: `--stack-size`, `[package.metadata.wasm86]
+  stack-size`, and `BuildOptions` in the library API.
+- `build_cargo_bin` and `build_rs_file` take `&BuildOptions`;
+  `RUSTC_CODEGEN_FLAGS` is replaced by `rustc_codegen_flags(stack_size)`.
+- Host functions `cmdline`, `file_open`, `file_read`, `file_close`.
+
+### SDK (`wasm86-sdk`)
+
+- `heap::BumpHeap`, a global allocator for `alloc`.
+- `dos::command_line`, `dos::File` and `dos::Error`.
+- `bios::FineClock`, a microsecond clock from PIT channel 0.
+
+### Examples
+
+- `snake`, a text-mode game.
+- `chip8`, a CHIP-8 emulator built on the `chip8_core` crate, with CC0 ROMs
+  from the Chip8 Community Archive.
+
 ## [0.1.0]
 
 First release.
