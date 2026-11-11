@@ -20,6 +20,8 @@
 //!     - `i64`: returned in `[__tmp64_a + 0..8]`.
 //!   * Caller pops the argument words (`add sp, <param_bytes>`) and pushes
 //!     the return value onto the operand stack.
+//!   * `SI`/`DI` are callee-saved. A function keeps its most used `i32` local
+//!     in `DI:SI` and saves the caller's values just below its locals.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -31,6 +33,9 @@ use crate::wasm::*;
 /// `__image_end` and included in the `INT 21h AH=4Ah` MCB shrink so `[__mem_seg]`
 /// allocated immediately above never overlaps `CS:SP`.
 const HW_STACK_BYTES: usize = 8192;
+
+/// Starts the comment line before each compiled function.
+pub(crate) const FUNC_MARKER: &str = "; ---- func #";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CtrlKind {
@@ -633,11 +638,23 @@ fn emit_function(
         locals.push(LocalSlot { ty: lty, bp_off: -local_frame_bytes });
     }
 
+    let reg_local = pick_register_local(&body.instructions, &locals);
+    let reg_home = reg_local.map(|k| locals[k].bp_off);
+    // SI and DI are callee-saved; these operations use them as scratch.
+    let saves_si_di = reg_local.is_some()
+        || body
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instr::MemoryCopy | Instr::MemoryFill | Instr::I32DivU | Instr::I32RemU));
+    // Caller's SI and DI, saved just below the locals.
+    let saved_si = -(local_frame_bytes + 2);
+    let saved_di = -(local_frame_bytes + 4);
+
     let ret_ty = ftype.results.first().copied();
     let func_end_lbl = fresh_lbl(lbl);
     let epilogue_lbl = fresh_lbl(lbl);
 
-    writeln!(asm, "; ---- func #{func_idx}: {:?} -> {:?} ----", ftype.params, ftype.results).unwrap();
+    writeln!(asm, "{FUNC_MARKER}{func_idx}: {:?} -> {:?} ----", ftype.params, ftype.results).unwrap();
     writeln!(asm, "{}:", func_symbol(m, func_idx)).unwrap();
     writeln!(asm, "    push bp").unwrap();
     writeln!(asm, "    mov  bp, sp").unwrap();
@@ -655,6 +672,16 @@ fn emit_function(
             writeln!(asm, ".L{zlbl}:").unwrap();
             writeln!(asm, "    push ax").unwrap();
             writeln!(asm, "    loop .L{zlbl}").unwrap();
+        }
+    }
+    if saves_si_di {
+        writeln!(asm, "    push si\n    push di").unwrap();
+    }
+    if let Some(k) = reg_local {
+        if k < ftype.params.len() {
+            emit_reload_reg_local(asm, locals[k].bp_off);
+        } else {
+            writeln!(asm, "    xor  si, si\n    xor  di, di").unwrap();
         }
     }
 
@@ -946,6 +973,9 @@ fn emit_function(
                     .get(idx as usize)
                     .ok_or_else(|| format!("local.get {idx} out of bounds in func #{func_idx}"))?;
                 match slot.ty {
+                    ValType::I32 if reg_local == Some(idx as usize) => {
+                        writeln!(asm, "    push di\n    push si").unwrap();
+                    }
                     ValType::I32 => {
                         writeln!(asm, "    push word [{}]", fmt_bp(slot.bp_off + 2)).unwrap();
                         writeln!(asm, "    push word [{}]", fmt_bp(slot.bp_off)).unwrap();
@@ -965,6 +995,9 @@ fn emit_function(
                     .ok_or_else(|| format!("local.set {idx} out of bounds in func #{func_idx}"))?;
                 pop_ty(&mut val_stack, slot.ty, func_idx)?;
                 match slot.ty {
+                    ValType::I32 if reg_local == Some(idx as usize) => {
+                        writeln!(asm, "    pop  si\n    pop  di").unwrap();
+                    }
                     ValType::I32 => {
                         writeln!(asm, "    pop  word [{}]", fmt_bp(slot.bp_off)).unwrap();
                         writeln!(asm, "    pop  word [{}]", fmt_bp(slot.bp_off + 2)).unwrap();
@@ -983,6 +1016,10 @@ fn emit_function(
                     .ok_or_else(|| format!("local.tee {idx} out of bounds in func #{func_idx}"))?;
                 pop_ty(&mut val_stack, slot.ty, func_idx)?;
                 match slot.ty {
+                    ValType::I32 if reg_local == Some(idx as usize) => {
+                        writeln!(asm, "    pop  ax\n    pop  dx\n    mov  si, ax\n    mov  di, dx\n    push dx\n    push ax")
+                            .unwrap();
+                    }
                     ValType::I32 => {
                         writeln!(asm, "    pop  ax").unwrap();
                         writeln!(asm, "    pop  dx").unwrap();
@@ -1260,6 +1297,9 @@ fn emit_function(
             }
             Instr::MemoryCopy => {
                 // Stack: [..., dst: i32, src: i32, len: i32]
+                if let Some(home) = reg_home {
+                    emit_spill_reg_local(asm, home);
+                }
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
@@ -1289,9 +1329,15 @@ fn emit_function(
                 writeln!(asm, ".L{ok_l}:").unwrap();
                 writeln!(asm, "    call __rt_memcopy").unwrap();
                 writeln!(asm, ".L{skip_l}:").unwrap();
+                if let Some(home) = reg_home {
+                    emit_reload_reg_local(asm, home);
+                }
             }
             Instr::MemoryFill => {
                 // Stack: [..., dst: i32, val: i32, len: i32]
+                if let Some(home) = reg_home {
+                    emit_spill_reg_local(asm, home);
+                }
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
@@ -1316,6 +1362,9 @@ fn emit_function(
                 writeln!(asm, ".L{ok_l}:").unwrap();
                 writeln!(asm, "    call __rt_memfill").unwrap();
                 writeln!(asm, ".L{skip_l}:").unwrap();
+                if let Some(home) = reg_home {
+                    emit_reload_reg_local(asm, home);
+                }
             }
 
             // ---- Constants ----
@@ -1545,7 +1594,13 @@ fn emit_function(
             Instr::I32DivU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
+                if let Some(home) = reg_home {
+                    emit_spill_reg_local(asm, home);
+                }
                 writeln!(asm, "    pop  bx\n    pop  cx\n    pop  ax\n    pop  dx\n    call __rt_udivrem32\n    push dx\n    push ax").unwrap();
+                if let Some(home) = reg_home {
+                    emit_reload_reg_local(asm, home);
+                }
                 val_stack.push(ValType::I32);
             }
             Instr::I32RemS => {
@@ -1557,7 +1612,13 @@ fn emit_function(
             Instr::I32RemU => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
+                if let Some(home) = reg_home {
+                    emit_spill_reg_local(asm, home);
+                }
                 writeln!(asm, "    pop  bx\n    pop  cx\n    pop  ax\n    pop  dx\n    call __rt_udivrem32\n    push di\n    push si").unwrap();
+                if let Some(home) = reg_home {
+                    emit_reload_reg_local(asm, home);
+                }
                 val_stack.push(ValType::I32);
             }
             Instr::I32And => {
@@ -1835,11 +1896,55 @@ fn emit_function(
             emit_pop_tmp64_a(asm);
         }
     }
+    if saves_si_di {
+        writeln!(asm, "    mov  si, [{}]\n    mov  di, [{}]", fmt_bp(saved_si), fmt_bp(saved_di)).unwrap();
+    }
     writeln!(asm, "    mov  sp, bp").unwrap();
     writeln!(asm, "    pop  bp").unwrap();
     writeln!(asm, "    ret\n").unwrap();
 
     Ok(())
+}
+
+/// Picks the `i32` local to keep in `DI:SI`: the most used one, counting a use
+/// inside `n` nested loops as `8^n` uses, if that pays for saving the registers.
+fn pick_register_local(instrs: &[Instr], locals: &[LocalSlot]) -> Option<usize> {
+    let mut weight = vec![0u64; locals.len()];
+    let mut is_loop = Vec::new();
+    let mut depth = 0u32;
+    for instr in instrs {
+        match *instr {
+            Instr::Loop(_) => {
+                is_loop.push(true);
+                depth += 1;
+            }
+            Instr::Block(_) | Instr::If(_) => is_loop.push(false),
+            Instr::End => {
+                if is_loop.pop() == Some(true) {
+                    depth -= 1;
+                }
+            }
+            Instr::LocalGet(idx) | Instr::LocalSet(idx) | Instr::LocalTee(idx) => {
+                if let Some(w) = weight.get_mut(idx as usize) {
+                    *w += 8u64.pow(depth.min(6));
+                }
+            }
+            _ => {}
+        }
+    }
+    (0..locals.len())
+        .filter(|&k| locals[k].ty == ValType::I32)
+        .max_by_key(|&k| weight[k])
+        .filter(|&k| weight[k] >= 8)
+}
+
+/// Stores the register-held local to its frame slot before code that uses SI/DI.
+fn emit_spill_reg_local(asm: &mut String, home: i32) {
+    writeln!(asm, "    mov  [{}], si\n    mov  [{}], di", fmt_bp(home), fmt_bp(home + 2)).unwrap();
+}
+
+fn emit_reload_reg_local(asm: &mut String, home: i32) {
+    writeln!(asm, "    mov  si, [{}]\n    mov  di, [{}]", fmt_bp(home), fmt_bp(home + 2)).unwrap();
 }
 
 fn emit_push_u16_const(asm: &mut String, val: u16) {

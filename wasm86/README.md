@@ -104,7 +104,7 @@ suits programs that allocate up front.
 program then behaves, the optimizer is at fault; otherwise reduce the program
 and compare `-S` output. `tools/dosemu.py` runs a `.COM` under
 [Unicorn](https://www.unicorn-engine.org/) with just enough DOS and BIOS to
-trace it (`--trace`), count instructions per address (`--profile`), save the
+trace it (`--trace`), estimate 8088 clock cycles per address (`--profile`), save the
 mode `13h` screen (`--vram-png`), or feed it keys (`--keys`, `--scan`) and a
 command line.
 
@@ -126,7 +126,7 @@ command line.
 | Traps (out-of-bounds access, `unreachable`, divide by zero) | Print a message and exit with code 255 |
 
 Generated code is correct but not fast: 32-bit values are register pairs, and
-locals live in memory. The `fire` example (an 80x50 cell simulation) runs at
+all but one local per function live in memory. The `fire` example (an 80x50 cell simulation) runs at
 about 0.5 frames per second on an 8 MHz 8086.
 
 ## Examples

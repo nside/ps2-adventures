@@ -28,7 +28,7 @@ ap.add_argument("--key-ticks", type=int, default=0,
 ap.add_argument("--text-screen", action="store_true", help="print the 80x25 text screen at the end")
 ap.add_argument("--scan", default="",
                 help="port 60h scan codes as TICK:CODE pairs (hex code), e.g. 40:1e,42:9e,90:01")
-ap.add_argument("--profile", help="write per-IP execution counts here")
+ap.add_argument("--profile", help="write estimated clocks per instruction address here")
 ap.add_argument("--vram-png", help="write the mode 13h screen here at the end")
 args = ap.parse_args()
 
@@ -205,9 +205,11 @@ def hook_intr(uc, intno, _):
 
 uc.hook_add(UC_HOOK_INTR, hook_intr)
 
-# About an 8 MHz 8086: ~800K instructions a second, 18.2 ticks a second.
-TICK_STEPS = 44000
-FRAME_STEPS = TICK_STEPS * 182 // 700
+# An 8 MHz 8088 (see cost()): 18.2 timer ticks and 70 video frames a second.
+CPU_HZ = 8_000_000
+TICK_CYCLES = CPU_HZ * 10 // 182
+FRAME_CYCLES = CPU_HZ // 70
+cycles = 0
 port_state = {"dac_w": 0, "dac_i": 0}
 palette = [(i, i, i) for i in range(256)]
 dac = []
@@ -217,7 +219,7 @@ def hook_in(uc, port, size, _):
     if port == 0x3DA:
         port_state["reads"] = port_state.get("reads", 0) + 1
         # 70 Hz frames against the 18.2 Hz tick; retrace is the last tenth.
-        return 0x08 if steps % FRAME_STEPS >= FRAME_STEPS * 9 // 10 else 0
+        return 0x08 if cycles % FRAME_CYCLES >= FRAME_CYCLES * 9 // 10 else 0
     if port == 0x60:
         now = ticks()
         return next((c for t, c in reversed(scans) if t <= now), 0)
@@ -242,18 +244,76 @@ uc.hook_add(UC_HOOK_INSN, hook_out, None, 1, 0, UC_X86_INS_OUT)
 last = []
 prof = {} if args.profile else None
 
+MODRM_OPS = set(range(0x00, 0x40)) - {o for o in range(0x00, 0x40) if o & 7 >= 4}
+MODRM_OPS |= set(range(0x80, 0x90)) | {0xC4, 0xC5, 0xC6, 0xC7, 0xD0, 0xD1, 0xD2, 0xD3, 0xF6, 0xF7, 0xFE, 0xFF}
+STRING_COST = {0xA4: 18, 0xA5: 26, 0xAA: 11, 0xAB: 15, 0xAC: 13, 0xAD: 17, 0xA6: 22, 0xA7: 30, 0xAE: 15, 0xAF: 19}
+BRANCHES = set(range(0x70, 0x80)) | {0xE0, 0xE1, 0xE2, 0xE3}
+
+
+def cost(code):
+    """Approximate 8088 clocks: the 8-bit bus makes every instruction byte and
+    every byte of data cost about 4 clocks, plus execution time for the slow
+    operations. Taken branches add their queue flush in hook_code."""
+    i = 0
+    while code[i] in (0x26, 0x2E, 0x36, 0x3E, 0xF0, 0xF2, 0xF3):
+        i += 1
+    op = code[i]
+    if op in STRING_COST:
+        return STRING_COST[op]  # per iteration; REP runs the hook once per element
+    c = 4 * len(code) + 2
+    word = 2 if op & 1 or op in (0x8C, 0x8D, 0x8E, 0xC4, 0xC5) else 1
+    if op in MODRM_OPS:
+        modrm = code[i + 1]
+        reg = (modrm >> 3) & 7
+        if op in (0xF6, 0xF7) and reg >= 4:
+            c += (70, 80, 80, 90)[reg - 4] + 50 * (word - 1)
+        if modrm >> 6 != 3 and op != 0x8D:
+            rmw = (op < 0x40 and not op & 2 and op & 0x38 != 0x38) or op in (0x86, 0x87, 0xD0, 0xD1, 0xD2, 0xD3) \
+                or (0x80 <= op <= 0x83 and reg != 7) or (op in (0xF6, 0xF7) and reg in (2, 3)) \
+                or (op in (0xFE, 0xFF) and reg in (0, 1))
+            c += 8 + 4 * word * (2 if rmw else 1) + (4 * word if op in (0xC4, 0xC5) else 0)
+            if op == 0xFF and reg in (2, 6) or op == 0x8F:
+                c += 8
+    elif 0x50 <= op <= 0x5F or op in (0x06, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, 0x9C, 0x9D):
+        c += 10
+    elif op in (0xE8, 0xC3, 0xC2):
+        c += 20
+    elif op in (0xE9, 0xEB):
+        c += 12
+    elif 0xA0 <= op <= 0xA3:
+        c += 4 * word
+    elif op in (0xCD, 0xCF):
+        c += 50
+    elif op in (0xE4, 0xE5, 0xE6, 0xE7, 0xEC, 0xED, 0xEE, 0xEF):
+        c += 6
+    return c
+
+
+costs = {}
+prev_branch = None
+
 
 def hook_code(uc, addr, size, _):
-    global steps
+    global steps, cycles, prev_branch
     steps += 1
+    if prev_branch is not None and addr != prev_branch:
+        cycles += 12
+    c = costs.get(addr)
+    if c is None:
+        code = bytes(uc.mem_read(addr, size))
+        op = next(b for b in code if b not in (0x26, 0x2E, 0x36, 0x3E, 0xF0, 0xF2, 0xF3))
+        c = costs[addr] = (cost(code), addr + size if op in BRANCHES else None)
+    before = cycles
+    cycles += c[0]
+    prev_branch = c[1]
     last.append(addr)
     if prof is not None:
-        prof[addr] = prof.get(addr, 0) + 1
+        prof[addr] = prof.get(addr, 0) + c[0]
     if len(last) > 64:
         last.pop(0)
     if args.trace:
         print(f"{addr - PSP*16:04X}", file=sys.stderr)
-    if steps % TICK_STEPS == 0:
+    if cycles // TICK_CYCLES != before // TICK_CYCLES:
         t = int.from_bytes(uc.mem_read(0x46C, 4), "little") + 1
         uc.mem_write(0x46C, t.to_bytes(4, "little"))
 
@@ -266,7 +326,7 @@ except UcError as e:
     print(f"\n[unicorn error: {e}]", file=sys.stderr)
 
 sys.stdout.write(out.decode("cp437", "replace"))
-print(f"\n[exit={exit_code} steps={steps} cs:ip={r(UC_X86_REG_CS):04X}:{r(UC_X86_REG_IP):04X} "
+print(f"\n[exit={exit_code} steps={steps} cycles={cycles} cs:ip={r(UC_X86_REG_CS):04X}:{r(UC_X86_REG_IP):04X} "
       f"sp={r(UC_X86_REG_SP):04X}]", file=sys.stderr)
 print(f"[3DAh reads={port_state.get('reads', 0)}]", file=sys.stderr)
 if exit_code is None:

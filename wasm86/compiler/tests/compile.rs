@@ -101,6 +101,53 @@ pub extern "C" fn _start() {
 }
 
 #[test]
+fn functions_borrowing_si_di_preserve_them() {
+    let asm = build_source(
+        "si_di",
+        r#"#![no_std]
+#![no_main]
+#[link(wasm_import_module = "wasm86")]
+extern "C" {
+    fn exit(code: i32) -> !;
+}
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { exit(255) }
+}
+
+#[inline(never)]
+unsafe fn shift(p: *mut u8, len: usize, d: u32) -> u32 {
+    core::ptr::copy(p, p.add(4), len);
+    core::ptr::write_bytes(p, 0, len);
+    d / 7
+}
+
+#[no_mangle]
+pub extern "C" fn _start() {
+    let mut buf = [0u8; 64];
+    let mut acc = 0;
+    for i in 0..40u32 {
+        acc ^= unsafe { shift(buf.as_mut_ptr(), core::hint::black_box(8), i) };
+    }
+    unsafe { exit(acc as i32) }
+}
+"#,
+    )
+    .unwrap();
+    let mut borrowers = 0;
+    for func in asm.split("; ---- func #").skip(1) {
+        if ["__rt_memcopy", "__rt_memfill", "__rt_udivrem32"]
+            .iter()
+            .any(|h| func.contains(&format!("call {h}")))
+        {
+            borrowers += 1;
+            assert!(func.contains("    push si\n    push di\n"), "SI/DI not saved:\n{func}");
+        }
+    }
+    assert!(borrowers > 0);
+}
+
+#[test]
 fn rejects_floating_point() {
     let err = build_source(
         "float",

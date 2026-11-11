@@ -13,6 +13,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `build_cargo_bin` and `build_rs_file` take `&BuildOptions`;
   `RUSTC_CODEGEN_FLAGS` is replaced by `rustc_codegen_flags(stack_size)`.
 - Host functions `cmdline`, `file_open`, `file_read`, `file_close`.
+- Each function keeps its most used `i32` local in `DI:SI`.
+- Branches whose targets are in reach become single short jumps
+  (`shorten_branches`, run by `assemble`).
+
+### Fixed
+
+- The peephole pass could hoist a `pop` across `add sp, N`, miscompiling
+  `select` after 64-bit arithmetic (for example `saturating_mul`).
 
 ### SDK (`wasm86-sdk`)
 

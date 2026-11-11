@@ -5,7 +5,8 @@
 //! 1. `rustc` builds the program for `wasm32v1-none` with a single 64 KB page
 //!    of linear memory ([`build_rs_file`], [`build_cargo_bin`]).
 //! 2. [`translate`] turns the WebAssembly module into 8086 NASM source.
-//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM` image.
+//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM` image, after
+//!    [`shorten_branches`] has used a first assembly to shorten branches.
 //!
 //! The generated program runs on any 8086-compatible PC under DOS 2.0 or later.
 //! It may import only the host functions in the [`IMPORT_MODULE`] module, which
@@ -24,6 +25,7 @@
 
 mod codegen;
 mod peephole;
+mod relax;
 mod runtime;
 mod wasm;
 
@@ -222,8 +224,42 @@ pub fn translate(wasm_bytes: &[u8], options: &Options) -> Result<String, Error> 
     codegen::translate(&module, options.peephole).map_err(Error::Translate)
 }
 
+/// Rewrites conditional branches in [`translate`] output whose targets turn out
+/// to be within short-jump range, using the addresses from assembling it.
+/// [`assemble`] does this itself; call it to see the code that gets assembled.
+pub fn shorten_branches(asm_source: &str, tools: &Toolchain) -> Result<String, Error> {
+    let tmp = TempDir::new("relax")?;
+    let asm_path = tmp.path().join("in.asm");
+    let bin_path = tmp.path().join("in.bin");
+    let list_path = tmp.path().join("in.lst");
+    let mut asm = asm_source.to_string();
+    for _ in 0..4 {
+        write_file(&asm_path, asm.as_bytes())?;
+        let out = run(
+            Command::new(&tools.nasm)
+                .args(["-f", "bin", "-o"])
+                .arg(&bin_path)
+                .arg("-l")
+                .arg(&list_path)
+                .arg(&asm_path),
+            &tools.nasm,
+        )?;
+        if !out.status.success() {
+            return Err(tool_failed("nasm", &out));
+        }
+        let listing = std::fs::read_to_string(&list_path).map_err(|e| io_err(&list_path, e))?;
+        let shorter = relax::relax(&asm, &listing, codegen::FUNC_MARKER);
+        if shorter == asm {
+            break;
+        }
+        asm = shorter;
+    }
+    Ok(asm)
+}
+
 /// Assembles NASM source into a flat `.COM` file at `out_com`, returning its size.
 pub fn assemble(asm_source: &str, out_com: &Path, tools: &Toolchain) -> Result<usize, Error> {
+    let asm_source = shorten_branches(asm_source, tools)?;
     let tmp = TempDir::new("asm")?;
     let asm_path = tmp.path().join("out.asm");
     write_file(&asm_path, asm_source.as_bytes())?;

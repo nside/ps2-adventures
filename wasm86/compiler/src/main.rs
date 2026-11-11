@@ -130,7 +130,10 @@ fn run(args: Args) -> Result<(), BoxError> {
 
     let mut options = Options::default();
     options.peephole = !args.no_peephole;
-    let asm = wasm86::translate(&wasm, &options)?;
+    let mut asm = wasm86::translate(&wasm, &options)?;
+    if args.out.is_some() {
+        asm = wasm86::shorten_branches(&asm, &tools)?;
+    }
 
     if let Some(path) = &args.emit_asm {
         wasm86::write_file(path, asm.as_bytes())?;

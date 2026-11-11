@@ -37,6 +37,24 @@ fn values32() -> [u32; 20] {
     out
 }
 
+/// Uses `memory.copy`, `memory.fill` and unsigned division, which borrow
+/// `SI`/`DI`; the caller keeps its loop counter there.
+#[inline(never)]
+fn borrows_si_di(buf: &mut [u8], n: u32, len: usize) -> u32 {
+    buf.copy_within(0..len, 4);
+    buf[..len / 2].fill(n as u8);
+    n / 7 + buf[5] as u32
+}
+
+#[inline(never)]
+fn calls_si_di_borrower(buf: &mut [u8]) -> u32 {
+    let mut acc = 0u32;
+    for i in 0..40u32 {
+        acc = acc.wrapping_mul(31).wrapping_add(borrows_si_di(buf, i, black_box(8)) ^ i);
+    }
+    acc
+}
+
 #[inline(never)]
 fn parse_u32(s: &[u8]) -> Option<u32> {
     s.iter().try_fold(0u32, |n, &c| {
@@ -161,6 +179,7 @@ pub fn run(mut line: impl FnMut(&str, u64)) {
         }
         h.add(w);
     }
+    h.add(calls_si_di_borrower(&mut buf) as u64);
     line("memory copy/fill", h.0);
 
     let mut h = Fnv(0xCBF2_9CE4_8422_2325);
