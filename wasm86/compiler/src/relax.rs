@@ -23,20 +23,33 @@ const TRAP: &str = "__trap";
 /// Start address of each source line, from a NASM listing of `asm`.
 fn line_addresses(asm_lines: usize, listing: &str) -> Vec<Option<u32>> {
     let mut first = vec![None; asm_lines + 2];
+    let mut section_break = vec![false; asm_lines + 2];
     for l in listing.lines() {
         let mut it = l.split_whitespace();
-        let (Some(n), Some(addr)) = (it.next(), it.next()) else { continue };
-        let (Ok(n), true) = (n.parse::<usize>(), addr.len() == 8) else { continue };
-        let Ok(addr) = u32::from_str_radix(addr, 16) else { continue };
+        let (Some(n), Some(second)) = (it.next(), it.next()) else { continue };
+        let Ok(n) = n.parse::<usize>() else { continue };
+        if second == "section" {
+            if n < section_break.len() {
+                section_break[n] = true;
+            }
+            continue;
+        }
+        if second.len() != 8 {
+            continue;
+        }
+        let Ok(addr) = u32::from_str_radix(second, 16) else { continue };
         if n < first.len() && first[n].is_none() {
             first[n] = Some(addr);
         }
     }
-    // A line without code (a label) starts where the next code does.
+    // A line without code (a label) starts where the next code does, never
+    // crossing into a different NASM section (which resets `vstart=0`).
     let mut next = None;
     let mut out = vec![None; asm_lines];
     for n in (1..first.len()).rev() {
-        if first[n].is_some() {
+        if section_break[n] {
+            next = None;
+        } else if first[n].is_some() {
             next = first[n];
         }
         if n <= asm_lines {
@@ -96,10 +109,14 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
     let addr = line_addresses(lines.len(), listing);
     let start = lines.iter().position(|l| l.starts_with(first_func)).unwrap_or(lines.len());
+    let end = lines[start..]
+        .iter()
+        .position(|l| l.starts_with("__init_data:") || l.starts_with("section "))
+        .map_or(lines.len(), |off| start + off);
 
     let mut label_line: HashMap<String, usize> = HashMap::new();
     let mut refs: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, l) in lines.iter().enumerate().skip(start) {
+    for (i, l) in lines.iter().enumerate().take(end).skip(start) {
         if let Some(name) = label_of(l) {
             label_line.insert(name.to_string(), i);
             continue;
@@ -116,7 +133,7 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
     let mut stubs: Vec<(u32, String)> = Vec::new();
     let mut new_labels: Vec<(usize, String)> = Vec::new();
     let mut i = start;
-    while i < lines.len() {
+    while i < end {
         if label_of(&lines[i]).is_some_and(|l| !l.starts_with('.')) {
             // `.L` labels are local to the enclosing global label.
             stubs.clear();
@@ -202,10 +219,10 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
             out.push_str(&new_labels.next().unwrap().1);
             out.push_str(":\n");
         }
-        if l.is_empty() && i >= start {
+        if l.is_empty() && i >= start && i < end {
             continue;
         }
-        let l = if i >= start { l.replacen("jmp  near .L", "jmp  .L", 1) } else { l.clone() };
+        let l = if i >= start && i < end { l.replacen("jmp  near .L", "jmp  .L", 1) } else { l.clone() };
         out.push_str(&l);
         out.push('\n');
     }
@@ -261,5 +278,48 @@ mod tests {
             out,
             "__func_1:\n    jz   .L1\n.Ltrap2:\n    jmp  near __trap\n.L1:\n    nop\n    jnz  .Ltrap2\n    ja   .Ltrap2\n.L3:\n.L2:\n    ret\n"
         );
+    }
+
+    #[test]
+    fn handles_multisection_exe_listing() {
+        let asm = concat!(
+            "section .hdr start=0 vstart=0\n",
+            "    db \"MZ\"\n",
+            "section .text follows=.hdr align=16 vstart=0\n",
+            "; ---- func #0 ----\n",
+            "__func_0:\n",
+            "    jz   .L2\n",
+            "    jmp  near .L3\n",
+            ".L2:\n",
+            "    nop\n",
+            ".L3:\n",
+            "    ret\n",
+            "__init_data:\n",
+            "    ret\n",
+            "section .data follows=.text align=16 vstart=0\n",
+            "__data_0:\n",
+            "    db 0x01\n",
+        );
+        let lst = concat!(
+            "     1                                  section .hdr start=0 vstart=0\n",
+            "     2 00000000 4D5A                        db \"MZ\"\n",
+            "     3                                  section .text follows=.hdr align=16 vstart=0\n",
+            "     4                                  ; ---- func #0 ----\n",
+            "     5                                  __func_0:\n",
+            "     6 00000000 7403                        jz   .L2\n",
+            "     7 00000002 E90100                      jmp  near .L3\n",
+            "     8                                  .L2:\n",
+            "     9 00000005 90                          nop\n",
+            "    10                                  .L3:\n",
+            "    11 00000006 C3                          ret\n",
+            "    12                                  __init_data:\n",
+            "    13 00000007 C3                          ret\n",
+            "    14                                  section .data follows=.text align=16 vstart=0\n",
+            "    15                                  __data_0:\n",
+            "    16 00000000 01                          db 0x01\n",
+        );
+        let out = relax(asm, lst, "; ---- func #");
+        assert!(out.contains("    jnz  .L3\n"), "{out}");
+        assert!(out.contains("section .data follows=.text align=16 vstart=0\n__data_0:\n    db 0x01\n"));
     }
 }

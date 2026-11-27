@@ -1,12 +1,12 @@
-//! Compile `#![no_std]` Rust to Intel 8086 DOS `.COM` executables.
+//! Compile `#![no_std]` Rust to Intel 8086 DOS `.COM` and MZ `.EXE` executables.
 //!
 //! The pipeline has three stages:
 //!
 //! 1. `rustc` builds the program for `wasm32v1-none` with a single 64 KB page
 //!    of linear memory ([`build_rs_file`], [`build_cargo_bin`]).
 //! 2. [`translate`] turns the WebAssembly module into 8086 NASM source.
-//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM` image, after
-//!    [`shorten_branches`] has used a first assembly to shorten branches.
+//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM` or DOS MZ `.EXE`
+//!    image, after [`shorten_branches`] has used a first assembly to shorten branches.
 //!
 //! The generated program runs on any 8086-compatible PC under DOS 2.0 or later.
 //! It may import only the host functions in the [`IMPORT_MODULE`] module, which
@@ -30,6 +30,7 @@ mod runtime;
 mod wasm;
 
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +43,9 @@ pub const TARGET: &str = "wasm32v1-none";
 
 /// Largest `.COM` image DOS will load (64 KB minus the PSP and a small stack).
 pub const MAX_COM_SIZE: usize = 0xFE00;
+
+/// Largest `.EXE` code segment supported by the 16-bit near-code model (`0xFFF0` bytes).
+pub const MAX_EXE_CODE_SIZE: usize = 0xFFF0;
 
 /// Default size of the Rust stack at the bottom of linear memory.
 pub const DEFAULT_STACK_SIZE: u32 = 16 * 1024;
@@ -131,9 +135,14 @@ pub enum Error {
     Translate(String),
     /// A build option is out of range.
     InvalidOption(String),
-    /// The assembled image exceeds [`MAX_COM_SIZE`].
+    /// The assembled `.COM` image exceeds [`MAX_COM_SIZE`].
     TooLarge {
         /// Size of the assembled image in bytes.
+        size: usize,
+    },
+    /// The assembled `.EXE` code segment exceeds [`MAX_EXE_CODE_SIZE`].
+    CodeTooLarge {
+        /// Size of the assembled `.EXE` code segment in bytes.
         size: usize,
     },
 }
@@ -155,6 +164,9 @@ impl fmt::Display for Error {
             Error::TooLarge { size } => {
                 write!(f, ".COM image is {size} bytes; DOS loads at most {MAX_COM_SIZE} bytes")
             }
+            Error::CodeTooLarge { size } => {
+                write!(f, ".EXE code segment is {size} bytes; 8086 near code segment holds at most {MAX_EXE_CODE_SIZE} bytes")
+            }
         }
     }
 }
@@ -168,6 +180,16 @@ impl std::error::Error for Error {
     }
 }
 
+/// Output executable format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Flat single-segment DOS `.COM` image (default).
+    #[default]
+    Com,
+    /// Multi-segment DOS MZ `.EXE` image with separate code, init-data, and stack segments.
+    Exe,
+}
+
 /// Code generation options.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -175,11 +197,13 @@ pub struct Options {
     /// Run the peephole optimizer over each function (default `true`).
     /// Turning it off helps bisect a suspected miscompile.
     pub peephole: bool,
+    /// Output executable format (default [`OutputFormat::Com`]).
+    pub format: OutputFormat,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { peephole: true }
+        Options { peephole: true, format: OutputFormat::Com }
     }
 }
 
@@ -218,10 +242,10 @@ impl Toolchain {
     }
 }
 
-/// Translates a `wasm32v1-none` module into 8086 NASM source for a `.COM` file.
+/// Translates a `wasm32v1-none` module into 8086 NASM source for a `.COM` or `.EXE` file.
 pub fn translate(wasm_bytes: &[u8], options: &Options) -> Result<String, Error> {
     let module = wasm::parse(wasm_bytes).map_err(Error::Translate)?;
-    codegen::translate(&module, options.peephole).map_err(Error::Translate)
+    codegen::translate(&module, options.peephole, options.format).map_err(Error::Translate)
 }
 
 /// Rewrites conditional branches in [`translate`] output whose targets turn out
@@ -257,26 +281,90 @@ pub fn shorten_branches(asm_source: &str, tools: &Toolchain) -> Result<String, E
     Ok(asm)
 }
 
-/// Assembles NASM source into a flat `.COM` file at `out_com`, returning its size.
-pub fn assemble(asm_source: &str, out_com: &Path, tools: &Toolchain) -> Result<usize, Error> {
+/// Assembles NASM source into a DOS `.COM` or MZ `.EXE` file at `out_path`, returning its size.
+pub fn assemble(asm_source: &str, out_path: &Path, tools: &Toolchain) -> Result<usize, Error> {
     let asm_source = shorten_branches(asm_source, tools)?;
     let tmp = TempDir::new("asm")?;
     let asm_path = tmp.path().join("out.asm");
+    let list_path = tmp.path().join("out.lst");
     write_file(&asm_path, asm_source.as_bytes())?;
-    create_parent(out_com)?;
+    create_parent(out_path)?;
 
-    let out =
-        run(Command::new(&tools.nasm).args(["-f", "bin", "-o"]).arg(out_com).arg(&asm_path), &tools.nasm)?;
+    let out = run(
+        Command::new(&tools.nasm)
+            .args(["-f", "bin", "-o"])
+            .arg(out_path)
+            .arg("-l")
+            .arg(&list_path)
+            .arg(&asm_path),
+        &tools.nasm,
+    )?;
     if !out.status.success() {
         return Err(tool_failed("nasm", &out));
     }
 
-    let size = std::fs::metadata(out_com).map_err(|e| io_err(out_com, e))?.len() as usize;
-    if size > MAX_COM_SIZE {
-        let _ = std::fs::remove_file(out_com);
+    let size = std::fs::metadata(out_path).map_err(|e| io_err(out_path, e))?.len() as usize;
+    let is_exe = std::fs::File::open(out_path)
+        .ok()
+        .and_then(|mut f| {
+            let mut magic = [0u8; 2];
+            (f.read(&mut magic).ok()? == 2).then_some(magic == *b"MZ")
+        })
+        .unwrap_or(false);
+
+    if is_exe {
+        let listing = std::fs::read_to_string(&list_path).map_err(|e| io_err(&list_path, e))?;
+        let code_size = exe_code_size_from_listing(&listing).unwrap_or_else(|| size.saturating_sub(32));
+        if code_size > MAX_EXE_CODE_SIZE {
+            let _ = std::fs::remove_file(out_path);
+            return Err(Error::CodeTooLarge { size: code_size });
+        }
+    } else if size > MAX_COM_SIZE {
+        let _ = std::fs::remove_file(out_path);
         return Err(Error::TooLarge { size });
     }
     Ok(size)
+}
+
+/// Parses the byte length of `section .text` from a NASM `-l` listing.
+fn exe_code_size_from_listing(listing: &str) -> Option<usize> {
+    let mut in_text = false;
+    let mut max_end: Option<usize> = None;
+    for line in listing.lines() {
+        let mut it = line.split_whitespace();
+        let Some(first) = it.next() else { continue };
+        if first.parse::<usize>().is_err() {
+            continue;
+        }
+        let Some(second) = it.next() else { continue };
+        if second == "section" {
+            in_text = it.next() == Some(".text");
+            continue;
+        }
+        if !in_text || second.len() != 8 {
+            continue;
+        }
+        let Ok(addr) = usize::from_str_radix(second, 16) else { continue };
+        let Some(bytes_tok) = it.next() else { continue };
+        let len = if let Some(unit) = bytes_tok.strip_suffix("<rep") {
+            let count = it
+                .next()
+                .and_then(|t| t.strip_suffix("h>"))
+                .and_then(|h| usize::from_str_radix(h, 16).ok())
+                .unwrap_or(0);
+            (unit.len() / 2) * count
+        } else {
+            let hex = bytes_tok.trim_end_matches('-');
+            if hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                hex.len() / 2
+            } else {
+                0
+            }
+        };
+        let end = addr + len;
+        max_end = Some(max_end.map_or(end, |m| m.max(end)));
+    }
+    max_end
 }
 
 /// Builds a single `#![no_std]` source file with `rustc` and returns the module.
@@ -461,5 +549,41 @@ mod tests {
     #[test]
     fn rejects_garbage_input() {
         assert!(matches!(translate(b"not wasm", &Options::default()), Err(Error::Translate(_))));
+    }
+
+    #[test]
+    fn parses_exe_code_size_from_listing() {
+        let lst = concat!(
+            "     1                                  section .hdr start=0 vstart=0\n",
+            "     2 00000000 4D5A                        db \"MZ\"\n",
+            "     3                                  section .text follows=.hdr align=16 vstart=0\n",
+            "     4 00000000 90<rep 101D0h>              times 66000 nop\n",
+            "     5 000101D0 C3                          ret\n",
+            "     6 000101D1 00<rep Fh>                  align 16, db 0\n",
+            "     7                                  section .data follows=.text align=16 vstart=0\n",
+            "     8 00000000 01020304                    db 1, 2, 3, 4\n",
+        );
+        assert_eq!(exe_code_size_from_listing(lst), Some(0x101E0));
+    }
+
+    #[test]
+    fn rejects_oversized_exe_code_segment() {
+        let asm = concat!(
+            "BITS 16\nCPU 8086\n",
+            "section .hdr start=0 vstart=0\n",
+            "    db \"MZ\"\n",
+            "    times 32-($-$$) db 0\n",
+            "section .text follows=.hdr align=16 vstart=0\n",
+            "    times 0x10000 nop\n",
+            "    align 16, db 0\n",
+            "section .data follows=.text align=16 vstart=0\n",
+            "    db 1\n",
+            "    align 16, db 0\n",
+        );
+        let tmp = TempDir::new("bigexe").unwrap();
+        let out = tmp.path().join("big.exe");
+        let err = assemble(asm, &out, &Toolchain::detect()).unwrap_err();
+        assert!(matches!(err, Error::CodeTooLarge { size } if size == 0x10000), "{err}");
+        assert!(!out.exists());
     }
 }

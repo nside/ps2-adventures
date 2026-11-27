@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wasm86::{Error, Options, Toolchain};
+use wasm86::{BuildOptions, Error, Options, OutputFormat, Toolchain};
 
 #[path = "../../examples/selftest/src/checks.rs"]
 mod checks;
@@ -28,6 +28,165 @@ fn no_peephole() -> Options {
     let mut o = Options::default();
     o.peephole = false;
     o
+}
+
+fn exe_options(peephole: bool) -> Options {
+    let mut o = Options::default();
+    o.peephole = peephole;
+    o.format = OutputFormat::Exe;
+    o
+}
+
+fn verify_mz_header(path: &Path) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.len() >= 32, "MZ file too short: {}", bytes.len());
+    assert_eq!(&bytes[0..2], b"MZ");
+    let last_page = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+    let pages = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let reloc_count = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let header_paras = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let expected_len = if last_page == 0 { pages * 512 } else { (pages - 1) * 512 + last_page };
+    assert_eq!(expected_len, bytes.len(), "MZ header size mismatch for {}", path.display());
+    assert_eq!(reloc_count, 0);
+    assert_eq!(header_paras, 2);
+}
+
+const LARGE_EXE_DATA_LEN: usize = 56_320;
+
+const LARGE_EXE_SOURCE: &str = r#"#![no_std]
+#![no_main]
+
+#[link(wasm_import_module = "wasm86")]
+extern "C" {
+    fn print_bytes(ptr: *const u8, len: usize);
+    fn cmdline(ptr: *mut u8, cap: i32) -> i32;
+    fn exit(code: i32) -> !;
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { exit(255) }
+}
+
+const fn make_blob() -> [u8; 56_320] {
+    let mut buf = [0u8; 56_320];
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = (((i * 131 + 17) ^ (i >> 3)) & 0xFF) as u8 | 1;
+        i += 1;
+    }
+    buf
+}
+
+static BLOB: [u8; 56_320] = make_blob();
+
+macro_rules! def_stage {
+    ($name:ident, $k:expr, $mul:expr, $rot:expr) => {
+        #[inline(never)]
+        fn $name(blob: &[u8], mut h: u64, off: usize) -> u64 {
+            let mut i = 0;
+            while i < 4700 && off + i < blob.len() {
+                let b = blob[off + i] as u64;
+                h ^= b.wrapping_add($k);
+                h = h.wrapping_mul($mul);
+                if (i & 31) == 0 {
+                    h = h.rotate_left($rot) ^ (h >> 11) ^ ((off + i) as u64);
+                }
+                i += 1;
+            }
+            let d = (h & 0xFFFF) | 3;
+            (h / d) ^ (h % d).rotate_right($rot) ^ (h.wrapping_add($k * 17))
+        }
+    };
+}
+
+def_stage!(stage_00, 0x101, 0x0000_0100_0000_01B3, 5);
+def_stage!(stage_01, 0x203, 0x0000_0100_0000_01B5, 7);
+def_stage!(stage_02, 0x305, 0x0000_0100_0000_01B7, 11);
+def_stage!(stage_03, 0x407, 0x0000_0100_0000_01B9, 13);
+def_stage!(stage_04, 0x509, 0x0000_0100_0000_01BB, 17);
+def_stage!(stage_05, 0x60B, 0x0000_0100_0000_01BD, 19);
+def_stage!(stage_06, 0x70D, 0x0000_0100_0000_01BF, 23);
+def_stage!(stage_07, 0x80F, 0x0000_0100_0000_01C1, 29);
+def_stage!(stage_08, 0x911, 0x0000_0100_0000_01C3, 3);
+def_stage!(stage_09, 0xA13, 0x0000_0100_0000_01C5, 9);
+def_stage!(stage_10, 0xB15, 0x0000_0100_0000_01C7, 15);
+def_stage!(stage_11, 0xC17, 0x0000_0100_0000_01C9, 21);
+
+#[inline(never)]
+fn write_hex64(val: u64, out: &mut [u8; 16]) {
+    let hex = b"0123456789abcdef";
+    let mut i = 0;
+    while i < 16 {
+        let shift = (15 - i) * 4;
+        out[i] = hex[((val >> shift) & 0xF) as usize];
+        i += 1;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() {
+    let blob = core::hint::black_box(&BLOB[..]);
+    let stages: [fn(&[u8], u64, usize) -> u64; 12] = [
+        stage_00, stage_01, stage_02, stage_03, stage_04, stage_05, stage_06,
+        stage_07, stage_08, stage_09, stage_10, stage_11,
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut idx = 0;
+    while idx < stages.len() {
+        h = stages[idx](blob, h, idx * 4700);
+        idx += 1;
+    }
+    let mut hex = [0u8; 16];
+    write_hex64(h, &mut hex);
+    let mut tail = [0u8; 64];
+    let n = unsafe { cmdline(tail.as_mut_ptr(), tail.len() as i32) } as usize;
+    unsafe {
+        print_bytes(hex.as_ptr(), hex.len());
+        if n > 0 {
+            print_bytes(tail.as_ptr(), n);
+        }
+        print_bytes(b"\n".as_ptr(), 1);
+    }
+}
+"#;
+
+fn expected_large_exe_hash() -> u64 {
+    let mut blob = vec![0u8; LARGE_EXE_DATA_LEN];
+    for (i, b) in blob.iter_mut().enumerate() {
+        *b = (((i * 131 + 17) ^ (i >> 3)) & 0xFF) as u8 | 1;
+    }
+    let params: [(u64, u64, u32); 12] = [
+        (0x101, 0x0000_0100_0000_01B3, 5),
+        (0x203, 0x0000_0100_0000_01B5, 7),
+        (0x305, 0x0000_0100_0000_01B7, 11),
+        (0x407, 0x0000_0100_0000_01B9, 13),
+        (0x509, 0x0000_0100_0000_01BB, 17),
+        (0x60B, 0x0000_0100_0000_01BD, 19),
+        (0x70D, 0x0000_0100_0000_01BF, 23),
+        (0x80F, 0x0000_0100_0000_01C1, 29),
+        (0x911, 0x0000_0100_0000_01C3, 3),
+        (0xA13, 0x0000_0100_0000_01C5, 9),
+        (0xB15, 0x0000_0100_0000_01C7, 15),
+        (0xC17, 0x0000_0100_0000_01C9, 21),
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (idx, &(k, mul, rot)) in params.iter().enumerate() {
+        let off = idx * 4700;
+        let mut i = 0;
+        while i < 4700 && off + i < blob.len() {
+            let b = blob[off + i] as u64;
+            h ^= b.wrapping_add(k);
+            h = h.wrapping_mul(mul);
+            if (i & 31) == 0 {
+                h = h.rotate_left(rot) ^ (h >> 11) ^ ((off + i) as u64);
+            }
+            i += 1;
+        }
+        let d = (h & 0xFFFF) | 3;
+        h = (h / d) ^ (h % d).rotate_right(rot) ^ (h.wrapping_add(k * 17));
+    }
+    h
 }
 
 fn build_example(name: &str, options: &Options, out: &Path) -> usize {
@@ -54,7 +213,40 @@ fn examples_compile_with_and_without_peephole() {
         let opt = build_example(name, &Options::default(), &dir.join(format!("{name}.com")));
         let raw = build_example(name, &no_peephole(), &dir.join(format!("{name}-raw.com")));
         assert!(opt > 1000 && opt < raw, "{name}: optimized {opt} B, unoptimized {raw} B");
+
+        let exe_path = dir.join(format!("{name}.exe"));
+        let exe_opt = build_example(name, &exe_options(true), &exe_path);
+        let exe_raw = build_example(name, &exe_options(false), &dir.join(format!("{name}-raw.exe")));
+        verify_mz_header(&exe_path);
+        assert!(
+            exe_opt > 1000 && exe_opt < exe_raw,
+            "{name}.exe: optimized {exe_opt} B, unoptimized {exe_raw} B"
+        );
     }
+}
+
+#[test]
+fn exe_builds_large_program_over_64k() {
+    let tools = Toolchain::detect();
+    let dir = out_dir("large_exe");
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, LARGE_EXE_SOURCE).unwrap();
+    let mut build = BuildOptions::default();
+    build.stack_size = Some(4096);
+    let wasm = wasm86::build_rs_file(&rs, None, &build, &tools).unwrap();
+
+    // The same module exceeds the .COM limit...
+    let com_asm = wasm86::translate(&wasm, &Options::default()).unwrap();
+    let com_err = wasm86::assemble(&com_asm, &dir.join("large.com"), &tools).unwrap_err();
+    assert!(matches!(com_err, Error::TooLarge { size } if size > wasm86::MAX_COM_SIZE), "{com_err}");
+
+    // ...but succeeds as a multi-segment DOS MZ .EXE over 65 KB!
+    let exe_asm = wasm86::translate(&wasm, &exe_options(true)).unwrap();
+    let exe_path = dir.join("large.exe");
+    let exe_size = wasm86::assemble(&exe_asm, &exe_path, &tools).unwrap();
+    assert!(exe_size > 65_536, "expected >65 KB .EXE, got {exe_size} B");
+    assert!(exe_size > wasm86::MAX_COM_SIZE);
+    verify_mz_header(&exe_path);
 }
 
 #[test]
@@ -196,13 +388,52 @@ fn cli_rejects_bad_arguments() {
         concat!("wasm86 ", env!("CARGO_PKG_VERSION"))
     );
 
-    for args in
-        [&["--frobnicate", "x.rs", "-o", "x.com"][..], &["x.rs"], &["-o"], &["a.rs", "b.rs", "-o", "x.com"]]
-    {
+    for args in [
+        &["--frobnicate", "x.rs", "-o", "x.com"][..],
+        &["--format", "elf", "x.rs", "-o", "x.com"],
+        &["x.rs"],
+        &["-o"],
+        &["a.rs", "b.rs", "-o", "x.com"],
+    ] {
         let out = run(args);
         assert!(!out.status.success(), "{args:?} should fail");
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("wasm86: error:"), "{args:?}");
     }
+}
+
+#[test]
+fn cli_format_selection_and_summary() {
+    let bin = env!("CARGO_BIN_EXE_wasm86");
+    let dir = out_dir("cli_format");
+    let rs = dir.join("tiny.rs");
+    std::fs::write(
+        &rs,
+        "#![no_std]\n#![no_main]\n#[panic_handler]\nfn p(_: &core::panic::PanicInfo) -> ! { loop {} }\n#[no_mangle]\npub extern \"C\" fn _start() {}\n",
+    )
+    .unwrap();
+
+    // Auto-detects .EXE from uppercase .EXE extension and omits .COM limit text.
+    let exe = dir.join("TINY.EXE");
+    let out = Command::new(bin).arg(&rs).arg("-o").arg(&exe).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("DOS MZ .EXE") && !stderr.contains(".COM limit"), "{stderr}");
+    verify_mz_header(&exe);
+
+    // Explicit --format exe works with arbitrary extensions.
+    let bin_out = dir.join("tiny.bin");
+    let out = Command::new(bin).arg(&rs).args(["--format", "exe"]).arg("-o").arg(&bin_out).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    verify_mz_header(&bin_out);
+
+    // Default .COM output does not start with MZ and reports .COM limit percentage.
+    let com = dir.join("tiny.com");
+    let out = Command::new(bin).arg(&rs).arg("-o").arg(&com).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(".COM limit"), "{stderr}");
+    let bytes = std::fs::read(&com).unwrap();
+    assert_ne!(&bytes[0..2], b"MZ");
 }
 
 /// Runs the selftest example under Unicorn and compares every hash with the
@@ -254,4 +485,96 @@ fn emulated_gpt() {
         outputs.push(body);
     }
     assert_eq!(outputs[0], outputs[1], "optimized and unoptimized GPT builds disagree");
+}
+
+/// Runs `selftest.exe` (optimized and unoptimized) under Unicorn and compares
+/// every hash bit-for-bit with native `checks::run`.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_selftest_exe() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let mut expected = String::new();
+    checks::run(|name, hash| expected.push_str(&format!("{name}: {hash:016x}\n")));
+
+    let dir = out_dir("emulated_selftest_exe");
+    for (label, options) in [("optimized", exe_options(true)), ("unoptimized", exe_options(false))] {
+        let exe = dir.join(format!("selftest-{label}.exe"));
+        build_example("selftest", &options, &exe);
+        verify_mz_header(&exe);
+        let out = Command::new(&python)
+            .arg(root().join("tools/dosemu.py"))
+            .arg(&exe)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+        assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+        let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert_eq!(actual, expected, "{label} .EXE build disagrees with the host");
+    }
+}
+
+/// Runs `gpt.exe` (optimized and unoptimized) under Unicorn and verifies its
+/// generated output matches `gpt.com` bit-for-bit (exercising PSP cmdline,
+/// far allocations, and Q8 matmul/quantize with SS != DS).
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_gpt_exe() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = out_dir("emulated_gpt_exe");
+    let run_gpt = |path: &Path| -> String {
+        let out = Command::new(&python)
+            .arg(root().join("tools/dosemu.py"))
+            .arg(path)
+            .args(["/N", "16", "/T", "7", "/S", "42"])
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+        assert!(out.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let body = text.split("\n\n[").next().unwrap().to_string();
+        assert!(body.contains("ROMEO:\n"), "{}: unexpected output:\n{text}", path.display());
+        body
+    };
+
+    let com = dir.join("gpt.com");
+    build_example("gpt", &Options::default(), &com);
+    let com_out = run_gpt(&com);
+
+    for (label, options) in [("optimized", exe_options(true)), ("unoptimized", exe_options(false))] {
+        let exe = dir.join(format!("gpt-{label}.exe"));
+        build_example("gpt", &options, &exe);
+        verify_mz_header(&exe);
+        let exe_out = run_gpt(&exe);
+        assert_eq!(exe_out, com_out, "{label} gpt.exe disagrees with gpt.com");
+    }
+}
+
+/// Runs a >65 KB `.EXE` program under Unicorn and verifies its 56 KB static
+/// data segment and PSP command line are loaded and checksummed accurately.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_large_exe_over_64k() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let tools = Toolchain::detect();
+    let dir = out_dir("emulated_large_exe");
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, LARGE_EXE_SOURCE).unwrap();
+    let mut build = BuildOptions::default();
+    build.stack_size = Some(4096);
+    let wasm = wasm86::build_rs_file(&rs, None, &build, &tools).unwrap();
+
+    let exe_asm = wasm86::translate(&wasm, &exe_options(true)).unwrap();
+    let exe = dir.join("large.exe");
+    let size = wasm86::assemble(&exe_asm, &exe, &tools).unwrap();
+    assert!(size > 65_536, "expected >65 KB .EXE, got {size} B");
+    verify_mz_header(&exe);
+
+    let out = Command::new(&python)
+        .arg(root().join("tools/dosemu.py"))
+        .arg(&exe)
+        .args(["/TAG", "OK"])
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let expected = format!("{:016x} /TAG OK\n", expected_large_exe_hash());
+    assert_eq!(actual, expected);
 }

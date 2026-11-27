@@ -1,8 +1,8 @@
 //! Direct `wasm32v1-none` -> pure Intel 8086 real-mode NASM translator.
 //!
 //! Stack & ABI invariants:
-//! - `CS == DS == SS` throughout normal execution (`ES` is scratch for linear
-//!   memory `[__mem_seg]` and video RAM).
+//! - `CS == DS` throughout normal execution (`SS == CS` in `.COM`, separate
+//!   stack segment in `.EXE`; `ES` holds linear memory `[__mem_seg]`).
 //! - WASM operand stack lives directly on the 8086 hardware stack (`SS:SP`,
 //!   growing down):
 //!   * `i32` occupies 2 words (4 bytes): `[sp+0] = lo16`, `[sp+2] = hi16`.
@@ -26,12 +26,14 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::runtime::{emit_import, PREAMBLE_AND_RUNTIME};
+use crate::runtime::{emit_import, COM_PREAMBLE, EXE_PREAMBLE, RUNTIME_BODY};
 use crate::wasm::*;
+use crate::OutputFormat;
 
-/// Dedicated 8086 hardware stack size in `.COM` BSS (`CS:SP`), placed right after
-/// `__image_end` and included in the `INT 21h AH=4Ah` MCB shrink so `[__mem_seg]`
-/// allocated immediately above never overlaps `CS:SP`.
+/// Dedicated 8086 hardware stack size (`SS:SP`): placed right after `__image_end`
+/// in `.COM` BSS, or in its own uninitialized stack segment after init data in
+/// `.EXE`, and included in the `INT 21h AH=4Ah` MCB shrink so `[__mem_seg]`
+/// allocated immediately above never overlaps `SS:SP`.
 const HW_STACK_BYTES: usize = 8192;
 
 /// Starts the comment line before each compiled function.
@@ -192,7 +194,7 @@ enum Cmp64Kind {
     GeU,
 }
 
-pub fn translate(m: &Module, peephole: bool) -> Result<String, String> {
+pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<String, String> {
     if m.mem_min_pages > 1 {
         return Err(format!(
             "module requests {} WASM memory pages ({} KB), but 8086 linear segment holds at most 1 page (64 KB). \
@@ -234,7 +236,11 @@ pub fn translate(m: &Module, peephole: bool) -> Result<String, String> {
     }
 
     let mut asm = String::with_capacity(64 * 1024);
-    asm.push_str(PREAMBLE_AND_RUNTIME);
+    asm.push_str(match format {
+        OutputFormat::Com => COM_PREAMBLE,
+        OutputFormat::Exe => EXE_PREAMBLE,
+    });
+    asm.push_str(RUNTIME_BODY);
     asm.push('\n');
 
     // Entry wrapper (`__entry_start`)
@@ -325,45 +331,105 @@ pub fn translate(m: &Module, peephole: bool) -> Result<String, String> {
         }
     }
 
-    // Emit active data segments initializer
-    writeln!(asm, "__init_data:").unwrap();
-    if !m.data.is_empty() {
-        writeln!(asm, "    mov  es, [__mem_seg]").unwrap();
-        for (di, seg) in m.data.iter().enumerate() {
-            if seg.bytes.is_empty() {
-                continue;
-            }
-            let end = seg.offset as usize + seg.bytes.len();
-            if end > 65_536 {
-                return Err(format!(
-                    "data segment #{di} (offset {}, len {}) exceeds 64 KB linear memory",
-                    seg.offset,
-                    seg.bytes.len()
-                ));
-            }
-            writeln!(asm, "    mov  si, __data_{di}").unwrap();
-            writeln!(asm, "    mov  di, 0x{:04X}", seg.offset).unwrap();
-            writeln!(asm, "    mov  cx, {}", seg.bytes.len()).unwrap();
-            writeln!(asm, "    rep  movsb").unwrap();
-        }
-    }
-    writeln!(asm, "    ret\n").unwrap();
-
+    // Validate active data segments before emitting `__init_data` and data blobs.
+    let mut total_data_bytes: usize = 0;
     for (di, seg) in m.data.iter().enumerate() {
         if seg.bytes.is_empty() {
             continue;
         }
-        writeln!(asm, "__data_{di}:").unwrap();
-        for chunk in seg.bytes.chunks(16) {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
-            writeln!(asm, "    db {}", hex.join(", ")).unwrap();
+        let end = seg.offset as usize + seg.bytes.len();
+        if end > 65_536 {
+            return Err(format!(
+                "data segment #{di} (offset {}, len {}) exceeds 64 KB linear memory",
+                seg.offset,
+                seg.bytes.len()
+            ));
         }
+        total_data_bytes += seg.bytes.len();
+    }
+    if format == OutputFormat::Exe && total_data_bytes > 65_536 {
+        return Err(format!(
+            "total active data ({total_data_bytes} bytes) exceeds 64 KB .EXE init data segment"
+        ));
     }
 
-    writeln!(asm, "\nalign 2").unwrap();
-    writeln!(asm, "__image_end:").unwrap();
-    writeln!(asm, "__stack_bot equ __image_end").unwrap();
-    writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
+    // Emit active data segments initializer
+    writeln!(asm, "__init_data:").unwrap();
+    if total_data_bytes > 0 {
+        writeln!(asm, "    mov  es, [cs:__mem_seg]").unwrap();
+        if format == OutputFormat::Exe {
+            writeln!(asm, "    mov  ax, cs").unwrap();
+            writeln!(asm, "    add  ax, __data_para").unwrap();
+            writeln!(asm, "    mov  ds, ax").unwrap();
+        }
+        for (di, seg) in m.data.iter().enumerate() {
+            if seg.bytes.is_empty() {
+                continue;
+            }
+            if format == OutputFormat::Exe {
+                writeln!(asm, "    mov  si, __data_{di} - __data_base").unwrap();
+            } else {
+                writeln!(asm, "    mov  si, __data_{di}").unwrap();
+            }
+            writeln!(asm, "    mov  di, 0x{:04X}", seg.offset).unwrap();
+            let words = seg.bytes.len() / 2;
+            if words > 0 {
+                writeln!(asm, "    mov  cx, {words}").unwrap();
+                writeln!(asm, "    rep  movsw").unwrap();
+            }
+            if seg.bytes.len() % 2 != 0 {
+                writeln!(asm, "    movsb").unwrap();
+            }
+        }
+        if format == OutputFormat::Exe {
+            writeln!(asm, "    push cs").unwrap();
+            writeln!(asm, "    pop  ds").unwrap();
+        }
+    }
+    writeln!(asm, "    ret\n").unwrap();
+
+    match format {
+        OutputFormat::Com => {
+            for (di, seg) in m.data.iter().enumerate() {
+                if seg.bytes.is_empty() {
+                    continue;
+                }
+                writeln!(asm, "__data_{di}:").unwrap();
+                for chunk in seg.bytes.chunks(16) {
+                    let hex: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
+                    writeln!(asm, "    db {}", hex.join(", ")).unwrap();
+                }
+            }
+            writeln!(asm, "\nalign 2").unwrap();
+            writeln!(asm, "__image_end:").unwrap();
+            writeln!(asm, "__stack_bot equ __image_end").unwrap();
+            writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
+        }
+        OutputFormat::Exe => {
+            writeln!(asm, "align 16, db 0").unwrap();
+            writeln!(asm, "__code_end:\n").unwrap();
+            writeln!(asm, "section .data follows=.text align=16 vstart=0").unwrap();
+            writeln!(asm, "__data_base:").unwrap();
+            for (di, seg) in m.data.iter().enumerate() {
+                if seg.bytes.is_empty() {
+                    continue;
+                }
+                writeln!(asm, "__data_{di}:").unwrap();
+                for chunk in seg.bytes.chunks(16) {
+                    let hex: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
+                    writeln!(asm, "    db {}", hex.join(", ")).unwrap();
+                }
+            }
+            writeln!(asm, "align 16, db 0").unwrap();
+            writeln!(asm, "__data_end:\n").unwrap();
+            writeln!(asm, "__code_size  equ (__code_end - __image_start)").unwrap();
+            writeln!(asm, "__data_size  equ (__data_end - __data_base)").unwrap();
+            writeln!(asm, "__exe_size   equ 32 + __code_size + __data_size").unwrap();
+            writeln!(asm, "__data_para  equ __code_size >> 4").unwrap();
+            writeln!(asm, "__stack_para equ (__code_size + __data_size) >> 4").unwrap();
+            writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
+        }
+    }
 
     Ok(asm)
 }

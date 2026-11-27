@@ -3,20 +3,22 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use wasm86::{BuildOptions, Options, Toolchain};
+use wasm86::{BuildOptions, Options, OutputFormat, Toolchain};
 
 type BoxError = Box<dyn std::error::Error>;
 
 const USAGE: &str = "\
-Compile #![no_std] Rust to Intel 8086 DOS .COM executables.
+Compile #![no_std] Rust to Intel 8086 DOS .COM or MZ .EXE executables.
 
 Usage: wasm86 [OPTIONS] <INPUT>
 
 INPUT is a Cargo.toml, a crate directory, a single .rs file, or a .wasm module.
 
 Options:
-  -o, --out <FILE>        Write the .COM executable to FILE
+  -o, --out <FILE>        Write the DOS executable (.COM or .EXE) to FILE
   -S, --emit-asm <FILE>   Write the generated NASM source to FILE
+      --format <FMT>      Output format: com or exe (default: exe if --out ends
+                          with .exe, else com)
       --bin <NAME>        Binary to build when the package has several
       --stack-size <N>    Rust stack size in bytes (default 16384, or the package's
                           [package.metadata.wasm86] stack-size)
@@ -37,6 +39,7 @@ struct Args {
     input: Option<PathBuf>,
     out: Option<PathBuf>,
     emit_asm: Option<PathBuf>,
+    format: Option<OutputFormat>,
     bin: Option<String>,
     stack_size: Option<u32>,
     sdk_rlib: Option<PathBuf>,
@@ -71,6 +74,14 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             }
             "-o" | "--out" => args.out = Some(value(&flag)?.into()),
             "-S" | "--emit-asm" => args.emit_asm = Some(value(&flag)?.into()),
+            "--format" => {
+                let v = value(&flag)?;
+                args.format = Some(match v.to_ascii_lowercase().as_str() {
+                    "com" => OutputFormat::Com,
+                    "exe" => OutputFormat::Exe,
+                    _ => return Err(format!("bad --format `{v}` (expected `com` or `exe`)")),
+                });
+            }
             "--bin" => args.bin = Some(value(&flag)?),
             "--stack-size" => {
                 let v = value(&flag)?;
@@ -128,8 +139,23 @@ fn run(args: Args) -> Result<(), BoxError> {
     let input = args.input.as_deref().expect("checked by parse_args");
     let wasm = load_wasm(input, &args, &tools)?;
 
+    let format = args.format.unwrap_or_else(|| {
+        if args
+            .out
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            OutputFormat::Exe
+        } else {
+            OutputFormat::Com
+        }
+    });
+
     let mut options = Options::default();
     options.peephole = !args.no_peephole;
+    options.format = format;
     let mut asm = wasm86::translate(&wasm, &options)?;
     if args.out.is_some() {
         asm = wasm86::shorten_branches(&asm, &tools)?;
@@ -141,12 +167,17 @@ fn run(args: Args) -> Result<(), BoxError> {
     if let Some(out) = &args.out {
         let size = wasm86::assemble(&asm, out, &tools)?;
         if !args.quiet {
-            eprintln!(
-                "wasm86: {} -> {} ({size} bytes, {}% of the .COM limit)",
-                input.display(),
-                out.display(),
-                size * 100 / wasm86::MAX_COM_SIZE
-            );
+            match format {
+                OutputFormat::Com => eprintln!(
+                    "wasm86: {} -> {} ({size} bytes, {}% of the .COM limit)",
+                    input.display(),
+                    out.display(),
+                    size * 100 / wasm86::MAX_COM_SIZE
+                ),
+                OutputFormat::Exe => {
+                    eprintln!("wasm86: {} -> {} ({size} bytes, DOS MZ .EXE)", input.display(), out.display(),)
+                }
+            }
         }
     }
     Ok(())

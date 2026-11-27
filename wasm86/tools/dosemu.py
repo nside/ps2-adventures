@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Minimal DOS .COM harness on Unicorn for testing wasm86 output off-hardware.
+"""Minimal DOS .COM/.EXE harness on Unicorn for testing wasm86 output off-hardware.
 
-Usage: dosemu.py FILE.COM [ARGS...] [--max N] [--keys STR [--key-ticks N]] [--scan TICK:CODE,...]
+Usage: dosemu.py FILE.{COM,EXE} [ARGS...] [--max N] [--keys STR [--key-ticks N]] [--scan TICK:CODE,...]
                  [--trace] [--profile FILE] [--vram-png FILE] [--text-screen]
 
 Emulates only the DOS and BIOS services the wasm86 runtime uses. Program output
@@ -10,6 +10,7 @@ or 124 if it did not terminate within --max instructions.
 Requires `pip install unicorn`.
 """
 import sys
+import struct
 import argparse
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR, UC_HOOK_CODE, UC_HOOK_INSN, UcError
 from unicorn.x86_const import *
@@ -35,7 +36,6 @@ args = ap.parse_args()
 uc = Uc(UC_ARCH_X86, UC_MODE_16)
 uc.mem_map(0, 0x110000)
 img = open(args.com, "rb").read()
-uc.mem_write(PSP * 16 + 0x100, img)
 uc.mem_write(PSP * 16, b"\xCD\x20")
 tail = (" " + " ".join(args.cmdline)).encode() if args.cmdline else b""
 uc.mem_write(PSP * 16 + 0x80, bytes([len(tail)]) + tail + b"\r")
@@ -44,11 +44,39 @@ files = {}
 # BDA tick counter
 uc.mem_write(0x46C, b"\x00\x00\x00\x00")
 
-for r, v in ((UC_X86_REG_CS, PSP), (UC_X86_REG_DS, PSP), (UC_X86_REG_ES, PSP),
-             (UC_X86_REG_SS, PSP), (UC_X86_REG_SP, 0xFFFE)):
-    uc.reg_write(r, v)
-
-next_free = PSP + 0x1000
+if img[:2] == b"MZ":
+    if len(img) < 28:
+        sys.exit("dosemu: truncated MZ header")
+    (last_page, pages, reloc_count, header_paras, min_extra, _max_extra,
+     init_ss, init_sp, _checksum, init_ip, init_cs, reloc_off) = struct.unpack_from("<12H", img, 2)
+    hdr_bytes = header_paras * 16
+    exe_size = pages * 512 if last_page == 0 else (pages - 1) * 512 + last_page
+    body_end = min(len(img), exe_size) if pages > 0 else len(img)
+    body = bytearray(img[hdr_bytes:body_end])
+    load_seg = PSP + 0x10
+    for i in range(reloc_count):
+        r_off, r_seg = struct.unpack_from("<2H", img, reloc_off + i * 4)
+        pos = r_seg * 16 + r_off
+        val = struct.unpack_from("<H", body, pos)[0]
+        struct.pack_into("<H", body, pos, (val + load_seg) & 0xFFFF)
+    uc.mem_write(load_seg * 16, bytes(body))
+    cs = (load_seg + init_cs) & 0xFFFF
+    ss = (load_seg + init_ss) & 0xFFFF
+    for reg, v in ((UC_X86_REG_CS, cs), (UC_X86_REG_IP, init_ip),
+                   (UC_X86_REG_DS, PSP), (UC_X86_REG_ES, PSP),
+                   (UC_X86_REG_SS, ss), (UC_X86_REG_SP, init_sp)):
+        uc.reg_write(reg, v)
+    entry_addr = cs * 16 + init_ip
+    base_addr = load_seg * 16
+    next_free = load_seg + ((len(body) + 15) // 16) + min_extra
+else:
+    uc.mem_write(PSP * 16 + 0x100, img)
+    for reg, v in ((UC_X86_REG_CS, PSP), (UC_X86_REG_DS, PSP), (UC_X86_REG_ES, PSP),
+                   (UC_X86_REG_SS, PSP), (UC_X86_REG_SP, 0xFFFE)):
+        uc.reg_write(reg, v)
+    entry_addr = PSP * 16 + 0x100
+    base_addr = PSP * 16
+    next_free = PSP + 0x1000
 out = bytearray()
 keys = list(args.keys.encode())
 key_ready_tick = args.key_ticks
@@ -118,7 +146,17 @@ def hook_intr(uc, intno, _):
     ah = r(UC_X86_REG_AH)
     if intno == 0x21:
         if ah == 0x4A:
-            set_cf(False)
+            if r(UC_X86_REG_ES) == PSP:
+                bx = r(UC_X86_REG_BX)
+                if PSP + bx > MEM_TOP:
+                    w(UC_X86_REG_AX, 8)
+                    w(UC_X86_REG_BX, MEM_TOP - PSP)
+                    set_cf(True)
+                else:
+                    next_free = PSP + bx
+                    set_cf(False)
+            else:
+                set_cf(False)
         elif ah == 0x48:
             bx = r(UC_X86_REG_BX)
             if next_free + bx > MEM_TOP:
@@ -314,7 +352,7 @@ def hook_code(uc, addr, size, _):
     if len(last) > 64:
         last.pop(0)
     if args.trace:
-        print(f"{addr - PSP*16:04X}", file=sys.stderr)
+        print(f"{addr - base_addr:04X}", file=sys.stderr)
     if cycles // TICK_CYCLES != before // TICK_CYCLES:
         t = int.from_bytes(uc.mem_read(0x46C, 4), "little") + 1
         uc.mem_write(0x46C, t.to_bytes(4, "little"))
@@ -323,7 +361,7 @@ def hook_code(uc, addr, size, _):
 uc.hook_add(UC_HOOK_CODE, hook_code)
 
 try:
-    uc.emu_start(PSP * 16 + 0x100, 0, count=args.max)
+    uc.emu_start(entry_addr, 0, count=args.max)
 except UcError as e:
     print(f"\n[unicorn error: {e}]", file=sys.stderr)
 
@@ -332,7 +370,7 @@ print(f"\n[exit={exit_code} steps={steps} cycles={cycles} cs:ip={r(UC_X86_REG_CS
       f"sp={r(UC_X86_REG_SP):04X}]", file=sys.stderr)
 print(f"[3DAh reads={port_state.get('reads', 0)}]", file=sys.stderr)
 if exit_code is None:
-    print("[last IPs] " + " ".join(f"{a - PSP*16:04X}" for a in last[-24:]), file=sys.stderr)
+    print("[last IPs] " + " ".join(f"{a - base_addr:04X}" for a in last[-24:]), file=sys.stderr)
 
 if args.text_screen:
     text = uc.mem_read(0xB8000, 80 * 25 * 2)
@@ -341,7 +379,7 @@ if args.text_screen:
         print(line.decode("cp437").rstrip(), file=sys.stderr)
 
 if args.vram_png:
-    import zlib, struct
+    import zlib
     vram = uc.mem_read(0xA0000, 320 * 200)
     rows = b"".join(b"\x00" + b"".join(bytes(palette[px]) for px in vram[y*320:(y+1)*320]) for y in range(200))
     def chunk(t, d):
@@ -353,6 +391,6 @@ if args.vram_png:
 if prof is not None:
     with open(args.profile, "w") as f:
         for a, n in sorted(prof.items()):
-            f.write(f"{a - PSP*16:04X} {n}\n")
+            f.write(f"{a - base_addr:04X} {n}\n")
 
 sys.exit(124 if exit_code is None else exit_code)
