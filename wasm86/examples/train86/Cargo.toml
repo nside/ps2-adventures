@@ -1,0 +1,13 @@
+[package]
+name = "train86"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasm86-sdk.workspace = true
+
+[package.metadata.wasm86]
+# Trainable weights, gradients, momentum velocity, and UI scratch buffers live
+# in static BSS (~28 KB). A 6 KB stack leaves abundant headroom inside 64 KB.
+stack-size = 6144

@@ -80,5 +80,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "train86"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
 name = "wasm86-sdk"
 version = "0.1.0"
