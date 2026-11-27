@@ -38,7 +38,7 @@ jobs:
           python3 -m pip install --user unicorn
       - run: make lint
       - run: make test
-      - run: make selftest UNICORN_PY=python3
+      - run: make emulated UNICORN_PY=python3
       - run: make examples
       - uses: actions/upload-artifact@v4
         with:

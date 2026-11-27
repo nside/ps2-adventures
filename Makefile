@@ -21,7 +21,7 @@ WASM86_BIN := wasm86/target/release/wasm86
 UPLINK_SRC := uplink/Cargo.toml uplink/src/main.rs \
               $(shell find uplink/ps2-link uplink/ps2-mcp -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
 WASM86_SRC := $(shell find wasm86/compiler wasm86/sdk wasm86/examples -name target -prune -o \( -name '*.rs' -o -name '*.toml' \) -print)
-RUST_DEMOS := hello sysinfo fire selftest
+RUST_DEMOS := hello sysinfo fire snake chip8 gpt train86 raycast mandel selftest
 RUST_COMS  := $(RUST_DEMOS:%=$(BUILD_DIR)/wasm86/%.com)
 # Python with the `unicorn` package, for the off-hardware DOS harness
 UNICORN_PY ?= python3

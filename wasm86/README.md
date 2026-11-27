@@ -100,9 +100,14 @@ static HEAP: wasm86_sdk::heap::BumpHeap<{ 16 * 1024 }> = wasm86_sdk::heap::BumpH
 `BumpHeap` reclaims memory only when every allocation has been freed, so it
 suits programs that allocate up front.
 
+**Build a DOS MZ `.EXE` past the 64 KB `.COM` limit**: use an `.exe` output
+path (`wasm86 . -o APP.EXE`) or pass `--format exe`. The `.EXE` layout puts
+compiled code (up to 64 KB), initialized WASM data (up to 64 KB), and the 8 KB
+hardware stack in separate segments, so data-heavy programs easily exceed 64 KB.
+
 **Investigate a suspected miscompile**: rebuild with `--no-peephole`. If the
 program then behaves, the optimizer is at fault; otherwise reduce the program
-and compare `-S` output. `tools/dosemu.py` runs a `.COM` under
+and compare `-S` output. `tools/dosemu.py` runs a `.COM` or `.EXE` under
 [Unicorn](https://www.unicorn-engine.org/) with just enough DOS and BIOS to
 trace it (`--trace`), estimate 8088 clock cycles per address (`--profile`), save the
 mode `13h` screen (`--vram-png`), or feed it keys (`--keys`, `--scan`) and a
@@ -115,7 +120,7 @@ command line.
 | | |
 |---|---|
 | CPU | 8086/8088 instructions only; no FPU |
-| Program image | 65,024 bytes (the DOS `.COM` limit) |
+| Program image | 65,024 bytes as `.COM`; up to 64 KB code + 64 KB initialized data + dedicated stack as DOS MZ `.EXE` |
 | Linear memory | One 64 KB WebAssembly page: statics, heap, and a 16 KB Rust stack (configurable) |
 | RAM needed | The image size plus 72 KB of free conventional memory |
 | Floating point | Rejected at compile time; use `wasm86_sdk::fixed::Fix16` |
@@ -141,6 +146,9 @@ about 0.5 frames per second on an 8 MHz 8086.
 | `snake` | A text-mode game: keyboard, timing, PC speaker |
 | `chip8` | The [`chip8_core`](https://crates.io/crates/chip8_core) crate from crates.io as a DOS CHIP-8 emulator: `alloc`, file I/O, command line, port `60h` keyboard |
 | `gpt` | Transformer (Mini-GPT) with byte-level BPE-256 (or raw-byte v1), Q4_0/Q8_0 weights, `Fix16` math (`exp`/`sqrt`), 8086 LUT Q4_0/Q8_0 matmul (`far::q4_matmul`, `far::q8_matmul`) and quantization kernels, built-in 14 KB TinyShakespeare model, and optional external `.gpt8` models loaded into DOS conventional RAM; includes `train.py` |
+| `train86` | On-device 8086 neural language model trainer: pure `Fix16` forward/backprop/SGD with momentum, live MCGA Mode `13h` loss curve & text generation dashboard, plus `/T` text mode |
+| `raycast` | Wolf3D-style textured MCGA Mode `13h` `Fix16` DDA raycaster with 4 procedural wall textures, distance/side shading, mini-map, and PC speaker feedback |
+| `mandel` | Interactive progressive MCGA Mode `13h` Mandelbrot & Julia fractal explorer in `Fix16` with 4 color palettes, 70 Hz palette cycling, zoom/pan, and bookmarks |
 | `selftest` | Hashes of integer operations, compared with a native run by the test suite |
 
 ```sh
@@ -152,6 +160,7 @@ make examples          # target/dos/*.com
 ```sh
 make test              # unit and end-to-end tests (needs nasm and the wasm32v1-none target)
 make selftest          # run the selftest example under Unicorn (pip install unicorn)
+make emulated          # run all Unicorn emulation tests (.COM, .EXE, Q4_0, GPT, train86)
 make lint              # rustfmt, clippy and rustdoc with warnings denied
 ```
 

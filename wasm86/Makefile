@@ -2,10 +2,10 @@ CARGO      ?= cargo
 # Python with the `unicorn` package, for `make selftest`
 UNICORN_PY ?= python3
 OUT_DIR    ?= target/dos
-EXAMPLES   := hello sysinfo fire snake chip8 gpt selftest
+EXAMPLES   := hello sysinfo fire snake chip8 gpt train86 raycast mandel selftest
 WASM86     := target/release/wasm86
 
-.PHONY: all build test selftest lint fmt examples check clean
+.PHONY: all build test selftest emulated lint fmt examples check clean
 
 all: build examples
 
@@ -19,6 +19,10 @@ test:
 # Runs the selftest example under Unicorn and compares it with the same checks run natively
 selftest:
 	WASM86_PYTHON=$(UNICORN_PY) $(CARGO) test --test compile emulated_selftest -- --ignored
+
+# Runs all Unicorn emulation tests (.COM, .EXE, >64 KB .EXE, Q4_0 matmul, GPT, train86)
+emulated:
+	WASM86_PYTHON=$(UNICORN_PY) $(CARGO) test --test compile -- --ignored
 
 lint:
 	$(CARGO) fmt --check

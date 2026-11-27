@@ -33,12 +33,13 @@ make emu-stop
 
 ## WASM-86: `#![no_std]` Rust on the 8086
 
-[`wasm86/`](wasm86/README.md) compiles `#![no_std]` Rust to plain 8086 DOS `.COM` files by way of WebAssembly, with an SDK for DOS, BIOS, keyboard and MCGA graphics. It is a self-contained package (its own Cargo workspaces, docs, tests and license) that does not depend on the rest of this repository.
+[`wasm86/`](wasm86/README.md) compiles `#![no_std]` Rust to plain 8086 DOS `.COM` and multi-segment MZ `.EXE` files by way of WebAssembly, with an SDK for DOS, BIOS, keyboard, PC speaker, MCGA graphics, far conventional memory, and 8086-accelerated `Fix16` / Q4_0 / Q8_0 math. It is a self-contained package (its own Cargo workspaces, docs, tests and license) that does not depend on the rest of this repository.
 
 ```sh
 rustup target add wasm32v1-none
-make rust-demos                        # build/wasm86/{hello,sysinfo,fire,selftest}.com
+make rust-demos                        # build/wasm86/{hello,sysinfo,fire,snake,chip8,gpt,train86,raycast,mandel,selftest}.com
 make rust-selftest UNICORN_PY=python3  # selftest under Unicorn must match a native run (pip install unicorn)
+scripts/deploy_ps2.sh --port $PS2_PORT # upload Rust demos + optional models to C:\ASSIST2 over COM1
 ```
 
 ## Documentation

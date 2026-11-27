@@ -12,7 +12,8 @@ use wasm86::{BuildOptions, Error, Options, OutputFormat, Toolchain};
 #[path = "../../examples/selftest/src/checks.rs"]
 mod checks;
 
-const EXAMPLES: [&str; 7] = ["hello", "sysinfo", "fire", "snake", "chip8", "gpt", "selftest"];
+const EXAMPLES: [&str; 10] =
+    ["hello", "sysinfo", "fire", "snake", "chip8", "gpt", "train86", "raycast", "mandel", "selftest"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -189,13 +190,17 @@ fn expected_large_exe_hash() -> u64 {
     h
 }
 
-fn build_example(name: &str, options: &Options, out: &Path) -> usize {
+fn try_build_example(name: &str, options: &Options, out: &Path) -> Result<usize, Error> {
     let tools = Toolchain::detect();
     let manifest = root().join("examples").join(name).join("Cargo.toml");
-    let (path, wasm) = wasm86::build_cargo_bin(&manifest, &Default::default(), &tools).unwrap();
+    let (path, wasm) = wasm86::build_cargo_bin(&manifest, &Default::default(), &tools)?;
     assert!(path.ends_with(format!("{name}.wasm")), "{}", path.display());
-    let asm = wasm86::translate(&wasm, options).unwrap();
-    wasm86::assemble(&asm, out, &tools).unwrap()
+    let asm = wasm86::translate(&wasm, options)?;
+    wasm86::assemble(&asm, out, &tools)
+}
+
+fn build_example(name: &str, options: &Options, out: &Path) -> usize {
+    try_build_example(name, options, out).unwrap()
 }
 
 fn build_source(test: &str, source: &str) -> Result<String, Error> {
@@ -211,7 +216,15 @@ fn examples_compile_with_and_without_peephole() {
     let dir = out_dir("examples");
     for name in EXAMPLES {
         let opt = build_example(name, &Options::default(), &dir.join(format!("{name}.com")));
-        let raw = build_example(name, &no_peephole(), &dir.join(format!("{name}-raw.com")));
+        // Older toolchains (e.g. MSRV 1.84) can emit unoptimized code for large examples
+        // like `chip8` that exceeds the 65,024-byte .COM cap; `TooLarge` still proves
+        // peephole optimization shrank the binary into .COM range, and `.exe` below
+        // verifies both optimized and unoptimized assembly succeed cleanly.
+        let raw = match try_build_example(name, &no_peephole(), &dir.join(format!("{name}-raw.com"))) {
+            Ok(size) => size,
+            Err(Error::TooLarge { size }) => size,
+            Err(err) => panic!("{name}-raw.com failed: {err}"),
+        };
         assert!(opt > 1000 && opt < raw, "{name}: optimized {opt} B, unoptimized {raw} B");
 
         let exe_path = dir.join(format!("{name}.exe"));
@@ -790,4 +803,30 @@ pub extern "C" fn _start() {
         let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         assert_eq!(actual, expected, "{label} q4_matmul_far disagrees with host reference");
     }
+}
+
+/// Runs `train86` in `/T` text mode under Unicorn (optimized and unoptimized) and
+/// verifies both builds produce identical training traces and exit cleanly.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_train86() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = out_dir("emulated_train86");
+    let mut outputs = Vec::new();
+    for (label, options) in [("optimized", Options::default()), ("unoptimized", no_peephole())] {
+        let com = dir.join(format!("train86-{label}.com"));
+        build_example("train86", &options, &com);
+        let out = Command::new(&python)
+            .arg(root().join("tools/dosemu.py"))
+            .arg(&com)
+            .args(["/T", "/N", "10"])
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+        assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let body = text.split("\nDone:").next().unwrap().to_string();
+        assert!(body.contains("step  10"), "{label}: unexpected output:\n{text}");
+        outputs.push(body);
+    }
+    assert_eq!(outputs[0], outputs[1], "optimized and unoptimized train86 builds disagree");
 }
