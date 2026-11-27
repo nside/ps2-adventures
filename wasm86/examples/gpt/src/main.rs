@@ -1,26 +1,26 @@
 #![no_std]
 #![no_main]
 
-//! A character-level Transformer (Mini-GPT) running natively on an Intel 8086
-//! under DOS.
+//! A Transformer (Mini-GPT) running natively on an Intel 8086 under DOS.
 //!
-//! Uses `Fix16` fixed-point math and row-split Q8_0 quantized weights with
-//! 8086 quarter-squares matmul (`far::q8_matmul`), quantization, and vector
+//! Uses `Fix16` fixed-point math, byte-level BPE-256 (or raw-byte v1)
+//! tokenization, and row-split Q4_0 / Q8_0 quantized weights with 8086 LUT
+//! matmul (`far::q4_matmul`, `far::q8_matmul`), quantization, and vector
 //! kernels, inspired by `alesha-pro/llm.asm`.
 //!
 //! Usage:
 //!   `GPT [MODEL.BIN] [/P "prompt"] [/N tokens] [/T 0..30] [/S seed] [/I]`
 //!
-//! Without a model file it runs the built-in 18 KB TinyShakespeare checkpoint.
-//! Passing an external `.GPT8` file loads it into DOS conventional RAM
-//! (`INT 21h AH=48h`), supporting models up to ~400 KB on a 640 KB PC.
+//! Without a model file it runs the built-in Q4_0 + BPE-256 TinyShakespeare
+//! checkpoint. Passing an external `.GPT8` file loads it into DOS conventional
+//! RAM (`INT 21h AH=48h`), supporting models up to ~350 KB + KV cache on a 640 KB PC.
 
 mod model;
 
 use core::cell::UnsafeCell;
 
 use model::{Config, KvStore, Mem, State, HEADER_SIZE};
-use wasm86_sdk::dos::{self, FarBlock, File};
+use wasm86_sdk::dos;
 use wasm86_sdk::fixed::Fix16;
 use wasm86_sdk::{bios, far, keyboard, process, raw, video};
 
@@ -95,11 +95,23 @@ fn put_tenths(tenths: u32) {
 }
 
 #[inline(never)]
+fn put_rate(count: usize, secs10: u32, unit: &str) {
+    put_tenths((count as u32) * 100 / secs10);
+    puts(unit);
+}
+
+#[inline(never)]
 fn fail(msg: &str) -> ! {
     puts("GPT: ");
     puts(msg);
     put_byte(b'\n');
     process::exit(1)
+}
+
+#[inline]
+fn far_addr(base_seg: u16, base_off: u16, off: u32) -> (u16, u16) {
+    let total = (base_off as u32) + off;
+    (base_seg.wrapping_add((total >> 4) as u16), (total & 0xF) as u16)
 }
 
 struct FarMem {
@@ -112,39 +124,34 @@ impl FarMem {
         Self { base_seg: far::linear_seg(), base_off: slice.as_ptr() as u16 }
     }
 
-    fn from_block(block: &FarBlock) -> Self {
-        Self { base_seg: block.seg(), base_off: 0 }
-    }
-
-    #[inline]
-    fn addr(&self, off: u32) -> (u16, u16) {
-        let total = (self.base_off as u32) + off;
-        (self.base_seg.wrapping_add((total >> 4) as u16), (total & 0xF) as u16)
+    fn from_seg(seg: u16) -> Self {
+        Self { base_seg: seg, base_off: 0 }
     }
 }
 
 impl Mem for FarMem {
     #[inline(never)]
     fn read_u8(&self, addr: u32) -> u8 {
-        let (seg, off) = self.addr(addr);
+        let (seg, off) = far_addr(self.base_seg, self.base_off, addr);
         far::peek8(seg, off)
     }
 
     #[inline(never)]
     fn read_u16(&self, addr: u32) -> u16 {
-        let (seg, off) = self.addr(addr);
+        let (seg, off) = far_addr(self.base_seg, self.base_off, addr);
         far::peek16(seg, off)
     }
 
     #[inline(never)]
     fn read_bytes(&self, addr: u32, dst: &mut [u8]) {
-        let (seg, off) = self.addr(addr);
+        let (seg, off) = far_addr(self.base_seg, self.base_off, addr);
         far::read_bytes(seg, off, dst);
     }
 
     #[inline(never)]
-    fn q8_matmul(
+    fn matmul(
         &self,
+        is_q4: bool,
         w_addr: u32,
         m: usize,
         k: usize,
@@ -153,45 +160,49 @@ impl Mem for FarMem {
         sx_exp: &[u8],
         out: &mut [Fix16],
     ) {
-        let (seg, off) = self.addr(w_addr);
+        let (seg, off) = far_addr(self.base_seg, self.base_off, w_addr);
         // SAFETY: `Fix16` is `#[repr(transparent)]` over `i32`.
         let out_raw = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut i32, out.len()) };
-        far::q8_matmul(seg, off, m, k, xq, sx_mant, sx_exp, out_raw);
+        if is_q4 {
+            far::q4_matmul(seg, off, m, k, xq, sx_mant, sx_exp, out_raw);
+        } else {
+            far::q8_matmul(seg, off, m, k, xq, sx_mant, sx_exp, out_raw);
+        }
     }
 }
 
-struct FarKv(FarBlock);
+struct FarKv(u16);
 
 impl KvStore for FarKv {
     #[inline(never)]
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
-        let (seg, off) = self.0.addr(addr);
-        // SAFETY: `addr + data.len()` is bounded by `cfg.kv_bytes() <= block.len_bytes()`,
-        // and `off < 16` so `data` (<= 36 B) never wraps a 64 KB segment.
+        let (seg, off) = far_addr(self.0, 0, addr);
+        // SAFETY: `addr + data.len()` is bounded by `cfg.kv_bytes()`, and `off < 16`
+        // so `data` (<= 36 B) never wraps a 64 KB segment.
         unsafe { far::write_bytes(seg, off, data) }
     }
 
     #[inline(never)]
     fn read_bytes(&self, addr: u32, dst: &mut [u8]) {
-        let (seg, off) = self.0.addr(addr);
+        let (seg, off) = far_addr(self.0, 0, addr);
         far::read_bytes(seg, off, dst);
     }
 
     #[inline(never)]
     fn dot_i8(&self, addr: u32, x: &[i8]) -> i32 {
-        let (seg, off) = self.0.addr(addr);
+        let (seg, off) = far_addr(self.0, 0, addr);
         far::dot_i8(seg, off, x)
     }
 
     #[inline(never)]
     fn saxpy_i8(&self, addr: u32, scale: i32, acc: &mut [i32]) {
-        let (seg, off) = self.0.addr(addr);
+        let (seg, off) = far_addr(self.0, 0, addr);
         far::i8_saxpy(seg, off, scale, acc);
     }
 }
 
 struct Options<'a> {
-    model_path: Option<&'a [u8]>,
+    model_path: &'a [u8],
     prompt: &'a [u8],
     prompt_from_cli: bool,
     tokens: usize,
@@ -207,71 +218,113 @@ fn parse_u32(s: &[u8]) -> u32 {
         if !c.is_ascii_digit() {
             fail("bad arg");
         }
-        n = n.saturating_mul(10).saturating_add((c - b'0') as u32);
+        n = n.wrapping_mul(10).wrapping_add((c - b'0') as u32);
     }
     n
 }
 
 #[inline(never)]
-fn parse_args(args: &[u8]) -> Options<'_> {
-    let mut opts = Options {
-        model_path: None,
-        prompt: b"ROMEO:\n",
-        prompt_from_cli: false,
-        tokens: 120,
-        temp_tenths: 7,
-        seed: 42,
-        interactive: false,
-    };
-    let mut words = args.split(|&b| b == b' ' || b == b'\t').filter(|w| !w.is_empty());
-    while let Some(word) = words.next() {
+fn next_word<'a>(args: &'a [u8], pos: &mut usize) -> &'a [u8] {
+    let n = args.len();
+    let mut p = *pos;
+    while p < n && (args[p] == b' ' || args[p] == b'\t') {
+        p += 1;
+    }
+    let start = p;
+    while p < n && args[p] != b' ' && args[p] != b'\t' {
+        p += 1;
+    }
+    *pos = p;
+    &args[start..p]
+}
+
+#[inline(never)]
+fn parse_args<'a>(args: &'a [u8], opts: &mut Options<'a>) {
+    let mut pos = 0usize;
+    loop {
+        let word = next_word(args, &mut pos);
+        if word.is_empty() {
+            break;
+        }
         if word.len() != 2 || (word[0] != b'/' && word[0] != b'-') {
-            opts.model_path = Some(word);
+            opts.model_path = word;
             continue;
         }
-        match word[1] | 0x20 {
-            b'i' => opts.interactive = true,
-            b'n' => opts.tokens = parse_u32(words.next().unwrap_or(b"120")).clamp(1, 4096) as usize,
-            b't' => opts.temp_tenths = parse_u32(words.next().unwrap_or(b"7")).min(30),
-            b's' => opts.seed = parse_u32(words.next().unwrap_or(b"42")),
+        let flag = word[1] | 0x20;
+        if flag == b'i' {
+            opts.interactive = true;
+            continue;
+        }
+        let val = next_word(args, &mut pos);
+        if val.is_empty() {
+            continue;
+        }
+        match flag {
+            b'n' => opts.tokens = parse_u32(val).clamp(1, 4096) as usize,
+            b't' => opts.temp_tenths = parse_u32(val).min(30),
+            b's' => opts.seed = parse_u32(val),
             b'p' => {
-                if let Some(p) = words.next() {
-                    opts.prompt = p;
-                    opts.prompt_from_cli = true;
-                }
+                opts.prompt = val;
+                opts.prompt_from_cli = true;
             }
             _ => fail("usage: GPT [MODEL] [/P text] [/N toks] [/T 0..30] [/S seed] [/I]"),
         }
     }
-    opts
 }
 
 #[inline(never)]
-fn load_external_model(path: &[u8]) -> Result<(FarBlock, Config), &'static str> {
-    let mut file = File::open(path).map_err(|_| "open failed")?;
-    let mut hdr = [0u8; HEADER_SIZE];
-    if file.read_all(&mut hdr).unwrap_or(0) < HEADER_SIZE {
-        return Err("short header");
+fn alloc_far_seg(bytes: u32) -> u16 {
+    let paras = bytes.div_ceil(16);
+    if paras == 0 || paras > 0xFFFF {
+        fail("no DOS RAM");
     }
-    let cfg = Config::parse_header(&hdr)?;
-    let block = FarBlock::alloc_bytes(cfg.total_bytes).map_err(|_| "no DOS RAM")?;
+    // SAFETY: DOS allocates conventional memory; DOS reclaims all blocks on process exit.
+    let seg = unsafe { raw::dos_alloc(paras as i32) };
+    if seg < 0 {
+        fail("no DOS RAM");
+    }
+    seg as u16
+}
 
-    let (hseg, hoff) = block.addr(0);
-    // SAFETY: `block` holds `cfg.total_bytes >= HEADER_SIZE` bytes; `hoff == 0`.
-    unsafe { far::write_bytes(hseg, hoff, &hdr) };
+#[inline(never)]
+fn load_external_model(path: &[u8], cfg: &mut Config) -> u16 {
+    let mut zpath = [0u8; 128];
+    if path.len() >= zpath.len() {
+        fail("open failed");
+    }
+    zpath[..path.len()].copy_from_slice(path);
+    // SAFETY: `zpath` is NUL-terminated in linear memory.
+    let fd = unsafe { raw::file_open(zpath.as_ptr()) };
+    if fd < 0 {
+        fail("open failed");
+    }
+    let mut hdr = [0u8; HEADER_SIZE];
+    // SAFETY: `fd` is an open DOS handle and `hdr` holds `HEADER_SIZE` bytes.
+    if unsafe { raw::file_read(fd, hdr.as_mut_ptr(), HEADER_SIZE as i32) } < HEADER_SIZE as i32 {
+        fail("short header");
+    }
+    if !cfg.parse_header(&hdr) {
+        fail("bad GPT8");
+    }
+    let base_seg = alloc_far_seg(cfg.total_bytes);
+
+    // SAFETY: `base_seg` holds `cfg.total_bytes >= HEADER_SIZE` bytes; offset is 0.
+    unsafe { far::write_bytes(base_seg, 0, &hdr) };
 
     let mut loaded = HEADER_SIZE as u32;
     while loaded < cfg.total_bytes {
-        let rem = (cfg.total_bytes - loaded).min(32_768) as u16;
-        let (seg, off) = block.addr(loaded);
-        // SAFETY: `off < 16` and `rem <= 32768`, so `off + rem < 65536` and stays inside `block`.
-        let got = unsafe { file.read_far(seg, off, rem) }.unwrap_or(0);
-        if got == 0 {
-            return Err("short read");
+        let rem = (cfg.total_bytes - loaded).min(32_768) as i32;
+        let (seg, off) = far_addr(base_seg, 0, loaded);
+        // SAFETY: `off < 16` and `rem <= 32768`, so `off + rem < 65536` and stays inside the block.
+        let got = unsafe { raw::file_read_far(fd, seg as i32, off as i32, rem) };
+        if got <= 0 {
+            fail("short read");
         }
         loaded += got as u32;
     }
-    Ok((block, cfg))
+    // SAFETY: `fd` is an open DOS handle.
+    unsafe { raw::file_close(fd) };
+    base_seg
 }
 
 struct GenCfg<'a> {
@@ -282,41 +335,53 @@ struct GenCfg<'a> {
 }
 
 #[inline(never)]
-fn generate(cfg: &Config, mem: &FarMem, kv: &mut FarKv, st: &mut State, g: &GenCfg<'_>, rng: &mut u32) {
-    let mut ids = [0usize; model::MAX_SEQ];
-    let mut n_prompt = 0usize;
+fn expand_prompt(src: &[u8], dst: &mut [u8]) -> usize {
+    let mut out = 0usize;
     let mut i = 0usize;
-    while i < g.prompt.len() && n_prompt < cfg.max_seq {
-        let b = if g.expand_escapes
-            && g.prompt[i] == b'\\'
-            && i + 1 < g.prompt.len()
-            && g.prompt[i + 1] == b'n'
-        {
+    while i < src.len() && out < dst.len() {
+        let b = if src[i] == b'\\' && i + 1 < src.len() && src[i + 1] == b'n' {
             i += 2;
             b'\n'
         } else {
-            let c = g.prompt[i];
+            let c = src[i];
             i += 1;
             c
         };
-        if let Some(id) = st.encode_byte(b) {
-            ids[n_prompt] = id;
-            n_prompt += 1;
-            put_byte(b);
-        }
+        dst[out] = b;
+        out += 1;
     }
+    out
+}
+
+#[inline(never)]
+fn generate(cfg: &Config, mem: &FarMem, kv: &mut FarKv, st: &mut State, g: &GenCfg<'_>, rng: &mut u32) {
+    let mut raw_prompt = [0u8; 128];
+    let prompt = if g.expand_escapes {
+        let len = expand_prompt(g.prompt, &mut raw_prompt);
+        &raw_prompt[..len]
+    } else {
+        g.prompt
+    };
+    let mut ids = [0u8; model::MAX_SEQ];
+    let mut n_prompt = st.encode_prompt(cfg.vocab, prompt, &mut ids[..cfg.max_seq]);
+    let mut total_chars = 0usize;
     if n_prompt == 0 {
         ids[0] = 0;
         n_prompt = 1;
+    } else {
+        for &id in &ids[..n_prompt] {
+            let bytes = st.token_bytes(id as usize);
+            put_bytes(bytes);
+            total_chars += bytes.len();
+        }
     }
 
     let t0 = bios::ticks();
-    let mut pos = 0usize;
-    while pos < n_prompt {
-        model::forward(cfg, mem, kv, st, ids[pos], pos, pos + 1 == n_prompt);
-        pos += 1;
+    for (pos, &id) in ids[..n_prompt].iter().enumerate() {
+        model::forward(cfg, mem, kv, st, id as usize, pos, pos + 1 == n_prompt);
     }
 
+    let mut pos = n_prompt;
     let mut generated = 0usize;
     let max_gen = g.n_tokens.min(cfg.max_seq.saturating_sub(pos));
     while generated < max_gen {
@@ -326,7 +391,9 @@ fn generate(cfg: &Config, mem: &FarMem, kv: &mut FarKv, st: &mut State, g: &GenC
             }
         }
         let next = model::sample(&mut st.logits, cfg.vocab, g.temp, rng);
-        put_byte(st.decode_id(next));
+        let bytes = st.token_bytes(next);
+        put_bytes(bytes);
+        total_chars += bytes.len();
         generated += 1;
         if generated < max_gen {
             model::forward(cfg, mem, kv, st, next, pos, true);
@@ -336,14 +403,22 @@ fn generate(cfg: &Config, mem: &FarMem, kv: &mut FarKv, st: &mut State, g: &GenC
 
     let dt = bios::ticks().wrapping_sub(t0).max(1);
     let secs10 = (dt * 100 / bios::TICKS_PER_10_SECONDS).max(1);
-    let tps10 = ((n_prompt + generated) as u32) * 100 / secs10;
     put_kv("\n\n[", n_prompt as u32);
     put_kv("+", generated as u32);
-    puts(" tok in ");
+    puts(" tok");
+    if cfg.is_bpe() {
+        put_kv(" (", total_chars as u32);
+        puts(" ch)");
+    }
+    puts(" in ");
     put_tenths(secs10);
     puts("s, ");
-    put_tenths(tps10);
-    puts(" tok/s]\n");
+    put_rate(n_prompt + generated, secs10, " tok/s");
+    if cfg.is_bpe() {
+        puts(", ");
+        put_rate(total_chars, secs10, " ch/s");
+    }
+    puts("]\n");
 }
 
 #[inline(never)]
@@ -377,28 +452,35 @@ fn read_line(buf: &mut [u8]) -> Option<usize> {
 
 fn main() {
     let mut line = [0u8; 127];
-    let opts = parse_args(dos::command_line(&mut line));
+    let mut opts = Options {
+        model_path: b"",
+        prompt: b"ROMEO:\n",
+        prompt_from_cli: false,
+        tokens: 120,
+        temp_tenths: 7,
+        seed: 42,
+        interactive: false,
+    };
+    parse_args(dos::command_line(&mut line), &mut opts);
 
-    let (_ext_block, mem, cfg) = match opts.model_path {
-        None => {
-            let m = FarMem::from_linear(BUILTIN_MODEL);
-            let c = Config::from_mem(&m).unwrap_or_else(|e| fail(e));
-            (None, m, c)
+    let mut cfg = Config::zeroed();
+    let mem = if opts.model_path.is_empty() {
+        let m = FarMem::from_linear(BUILTIN_MODEL);
+        if !cfg.load_from_mem(&m) {
+            fail("bad GPT8");
         }
-        Some(path) => {
-            let (blk, c) = load_external_model(path).unwrap_or_else(|e| fail(e));
-            let m = FarMem::from_block(&blk);
-            (Some(blk), m, c)
-        }
+        m
+    } else {
+        FarMem::from_seg(load_external_model(opts.model_path, &mut cfg))
     };
 
-    let kv_bytes = cfg.kv_bytes();
-    let kv_block = FarBlock::alloc_bytes(kv_bytes).unwrap_or_else(|_| fail("no DOS RAM"));
-    let mut kv = FarKv(kv_block);
+    let mut kv = FarKv(alloc_far_seg(cfg.kv_bytes()));
 
     // SAFETY: `main` runs once on single-threaded DOS and holds the only reference.
     let st = unsafe { &mut *STATE.0.get() };
-    st.load_tables(&cfg, &mem);
+    if !st.load_tables(&cfg, &mem) {
+        fail("bad vocab");
+    }
 
     let temp = Fix16((opts.temp_tenths as i32) * 6_554);
     let mut rng = opts.seed;
@@ -406,6 +488,10 @@ fn main() {
     put_kv("8086 GPT L=", cfg.n_layers as u32);
     put_kv(" D=", cfg.dim as u32);
     put_kv(" FF=", cfg.hidden_dim as u32);
+    puts(if cfg.is_q4() { " Q4" } else { " Q8" });
+    if cfg.is_bpe() {
+        puts(" BPE");
+    }
     put_kv(" (", cfg.total_bytes.div_ceil(1024));
     puts(" KB)\n\n");
 

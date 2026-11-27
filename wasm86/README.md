@@ -140,7 +140,7 @@ about 0.5 frames per second on an 8 MHz 8086.
 | `fire` | Mode `13h` graphics, palette, timing |
 | `snake` | A text-mode game: keyboard, timing, PC speaker |
 | `chip8` | The [`chip8_core`](https://crates.io/crates/chip8_core) crate from crates.io as a DOS CHIP-8 emulator: `alloc`, file I/O, command line, port `60h` keyboard |
-| `gpt` | Character-level Transformer (Mini-GPT) with Q8_0 weights, `Fix16` math (`exp`/`sqrt`), 8086 quarter-squares Q8_0 matmul (`far::q8_matmul`) and quantization kernels, built-in 18 KB TinyShakespeare model, and optional external `.gpt8` models loaded into DOS conventional RAM (`FarBlock`); includes `train.py` |
+| `gpt` | Transformer (Mini-GPT) with byte-level BPE-256 (or raw-byte v1), Q4_0/Q8_0 weights, `Fix16` math (`exp`/`sqrt`), 8086 LUT Q4_0/Q8_0 matmul (`far::q4_matmul`, `far::q8_matmul`) and quantization kernels, built-in 14 KB TinyShakespeare model, and optional external `.gpt8` models loaded into DOS conventional RAM; includes `train.py` |
 | `selftest` | Hashes of integer operations, compared with a native run by the test suite |
 
 ```sh

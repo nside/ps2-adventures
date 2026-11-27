@@ -169,6 +169,7 @@ align 2
 __psp_seg:  dw 0
 __mem_seg:  dw 0
 __qsq_seg:  dw 0
+__q4_seg:   dw 0
 __tmp64_a:  dq 0
 __tmp64_b:  dq 0
 __tmp64_q:  dq 0
@@ -1922,6 +1923,272 @@ pub fn emit_import(name: &str) -> Option<&'static str> {
     or   ax, bx
     shl  di, cl
     or   dx, di
+    jmp  short .sh_done
+.sh_neg:
+    neg  bx
+    mov  cx, bx
+    call __rt_shl32
+.sh_done:
+    test si, si
+    jz   .add_row
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.add_row:
+    add  [bp-22], ax
+    adc  [bp-24], dx
+.next_blk:
+    inc  word [bp-26]
+    mov  ax, [bp-26]
+    cmp  ax, [bp-20]
+    jae  .row_done
+    jmp  near .blk_lp
+.row_done:
+    mov  di, [bp-18]
+    mov  ax, [bp-22]
+    mov  [es:di], ax
+    mov  ax, [bp-24]
+    mov  [es:di+2], ax
+    add  word [bp-18], 4
+    mov  ax, [bp-4]
+    add  ax, [bp-10]
+    mov  bx, ax
+    and  bx, 0x000F
+    mov  [bp-4], bx
+    mov  cl, 4
+    shr  ax, cl
+    add  [bp-2], ax
+    dec  word [bp-6]
+    jz   .done
+    jmp  near .row_lp
+.done:
+    pop  ds
+    pop  di
+    pop  si
+    mov  sp, bp
+    pop  bp
+    ret
+"#
+        }
+        // fn q4_matmul_far(params_ptr: *const u16)
+        // [bp+4] = linear memory offset of 8-word MatmulParams block:
+        //   +0: w_seg, +2: w_off (0..15), +4: m, +6: k (multiple of 32, <= 512),
+        //   +8: xq_ptr, +10: sx_mant_ptr, +12: sx_exp_ptr, +14: out_ptr
+        // Row-split Q4_0 format (block size 32): each row stores k/2 packed nibble
+        // bytes (lo = w0 + 8, hi = w1 + 8, w in [-7, +7]) followed by k/32 little-endian
+        // u16 Q0.16 scales (round((amax / 7.0) * 2^16)), stride = (k >> 1) + (k >> 4).
+        // Uses a lazily-allocated 9 KB direct-product LUT segment (__q4_seg):
+        //   0x0000..0x1FFF: lut[(x_u8 << 5) | (nib << 1)] = (x_i8 as i16) * (nib - 8)
+        //   0x2000..0x23FF: pre-shifted x_base[i] = (xq[i] as u8) << 5 for i in 0..k
+        "q4_matmul_far" => {
+            r#"__imp_q4_matmul_far:
+    push bp
+    mov  bp, sp
+    sub  sp, 30
+    push si
+    push di
+    push ds
+    cld
+    mov  ax, [cs:__q4_seg]
+    test ax, ax
+    jnz  .q4_ready
+    push es
+    mov  bx, 576                ; 576 paragraphs = 9216 bytes (8192 LUT + 1024 x_base)
+    mov  ah, 0x48
+    int  0x21
+    jnc  .q4_alloc_ok
+    jmp  near __oom
+.q4_alloc_ok:
+    mov  [cs:__q4_seg], ax
+    mov  es, ax
+    xor  di, di
+    xor  bx, bx                 ; BL = x_u8 (0..255)
+.q4_x:
+    mov  al, bl
+    cbw                         ; AX = signed x (-128..+127)
+    mov  dx, ax                 ; DX = x
+    shl  ax, 1
+    shl  ax, 1
+    shl  ax, 1                  ; AX = 8 * x
+    neg  ax                     ; AX = -8 * x (nib = 0 -> w = -8)
+    mov  cx, 16
+.q4_w:
+    stosw
+    add  ax, dx
+    loop .q4_w
+    inc  bl
+    jnz  .q4_x
+    pop  es
+.q4_ready:
+    mov  bx, [bp+4]
+    mov  ax, [es:bx+0]
+    mov  [bp-2], ax             ; w_seg
+    mov  ax, [es:bx+2]
+    mov  [bp-4], ax             ; w_off
+    mov  ax, [es:bx+4]
+    mov  [bp-6], ax             ; m_rem
+    test ax, ax
+    jnz  .have_rows
+    jmp  near .done
+.have_rows:
+    mov  ax, [es:bx+6]
+    mov  [bp-8], ax             ; k
+    shr  ax, 1                  ; k >> 1 (packed weight bytes per row)
+    mov  dx, ax
+    mov  cl, 3
+    shr  dx, cl                 ; k >> 4 (scale bytes per row = nb * 2)
+    add  ax, dx
+    mov  [bp-10], ax            ; row_stride = (k >> 1) + (k >> 4)
+    shr  dx, 1
+    mov  [bp-20], dx            ; nb = k >> 5
+    mov  ax, [es:bx+8]
+    mov  [bp-12], ax            ; xq_ptr
+    mov  ax, [es:bx+10]
+    mov  [bp-14], ax            ; sx_mant_ptr
+    mov  ax, [es:bx+12]
+    mov  [bp-16], ax            ; sx_exp_ptr
+    mov  ax, [es:bx+14]
+    mov  [bp-18], ax            ; out_ptr
+    ; Precompute x_base[i] = (xq[i] as u8) << 5 into __q4_seg:0x2000 once for all m rows.
+    push es
+    mov  ds, [cs:__mem_seg]
+    mov  si, [bp-12]
+    mov  es, [cs:__q4_seg]
+    mov  di, 0x2000
+    mov  dx, [bp-8]
+    mov  cl, 5
+.pre_x:
+    lodsb
+    xor  ah, ah
+    shl  ax, cl
+    stosw
+    dec  dx
+    jnz  .pre_x
+    pop  es
+.row_lp:
+    xor  ax, ax
+    mov  [bp-22], ax            ; acc_lo = 0
+    mov  [bp-24], ax            ; acc_hi = 0
+    mov  [bp-26], ax            ; b = 0
+.blk_lp:
+    mov  bx, [bp-26]
+    shl  bx, 1
+    mov  si, [bp-14]
+    mov  ax, [es:si+bx]         ; sx = sx_mant[b]
+    test ax, ax
+    jnz  .sx_nz
+    jmp  near .next_blk
+.sx_nz:
+    mov  ds, [bp-2]
+    mov  si, [bp-8]
+    shr  si, 1
+    add  si, [bp-4]
+    mov  dx, [ds:si+bx]         ; sw = row[(k >> 1) + b*2]
+    test dx, dx
+    jnz  .sw_nz
+    jmp  near .next_blk
+.sw_nz:
+    mul  dx                     ; DX = (sw * sx) >> 16
+    test dx, dx
+    jnz  .pair_nz
+    jmp  near .next_blk
+.pair_nz:
+    mov  [bp-28], dx            ; pair
+    mov  bx, [bp-26]
+    mov  si, [bp-16]
+    mov  al, [es:si+bx]         ; sx_exp[b]
+    xor  ah, ah
+    sub  ax, 16
+    mov  [bp-30], ax            ; shift_r = sx_exp[b] - 16
+    mov  ax, bx
+    mov  cl, 4
+    shl  ax, cl                 ; b * 16 (packed byte offset in row)
+    mov  si, [bp-4]
+    add  si, ax                 ; SI = w_off + b*16
+    shl  ax, 1
+    shl  ax, 1                  ; b * 64
+    add  ax, 0x2000
+    mov  di, ax                 ; DI = 0x2000 + b*64
+    push es
+    push bp
+    mov  es, [bp-2]             ; ES:SI = row_w + b*16
+    mov  ds, [cs:__q4_seg]      ; DS = __q4_seg (8 KB LUT + x_base)
+    xor  bp, bp                 ; BP = signed 16-bit dot (|dot| <= 32*127*8 = 32512)
+    xor  ax, ax                 ; AH = 0 throughout loop
+    xor  dx, dx                 ; DH = 0 throughout loop
+    mov  cl, 3                  ; CL = 3 for (byte & 0xF0) >> 3
+.dot8:
+    es lodsb
+    mov  dl, al
+    and  al, 0x0F
+    shl  al, 1
+    mov  bx, [di]
+    add  bx, ax
+    add  bp, [bx]
+    and  dl, 0xF0
+    shr  dl, cl
+    mov  bx, [di+2]
+    add  bx, dx
+    add  bp, [bx]
+    es lodsb
+    mov  dl, al
+    and  al, 0x0F
+    shl  al, 1
+    mov  bx, [di+4]
+    add  bx, ax
+    add  bp, [bx]
+    and  dl, 0xF0
+    shr  dl, cl
+    mov  bx, [di+6]
+    add  bx, dx
+    add  bp, [bx]
+    es lodsb
+    mov  dl, al
+    and  al, 0x0F
+    shl  al, 1
+    mov  bx, [di+8]
+    add  bx, ax
+    add  bp, [bx]
+    and  dl, 0xF0
+    shr  dl, cl
+    mov  bx, [di+10]
+    add  bx, dx
+    add  bp, [bx]
+    es lodsb
+    mov  dl, al
+    and  al, 0x0F
+    shl  al, 1
+    mov  bx, [di+12]
+    add  bx, ax
+    add  bp, [bx]
+    and  dl, 0xF0
+    shr  dl, cl
+    mov  bx, [di+14]
+    add  bx, dx
+    add  bp, [bx]
+    add  di, 16
+    test di, 0x003F
+    jnz  .dot8
+    mov  ax, bp
+    pop  bp
+    pop  es
+    ; Scale signed 16-bit dot (AX) by unsigned pair ([bp-28]), shift by [bp-30].
+    xor  si, si
+    test ax, ax
+    jz   .next_blk
+    jns  .dpos
+    inc  si
+    neg  ax
+.dpos:
+    mul  word [bp-28]           ; DX:AX = |dot| * pair (< 2^31)
+    mov  bx, [bp-30]
+    test bx, bx
+    jz   .sh_done
+    js   .sh_neg
+    cmp  bx, 32
+    jae  .next_blk
+    mov  cx, bx
+    call __rt_shru32
     jmp  short .sh_done
 .sh_neg:
     neg  bx

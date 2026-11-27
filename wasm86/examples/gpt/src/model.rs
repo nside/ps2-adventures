@@ -1,9 +1,10 @@
-//! Pure fixed-point (`Fix16` + Q8_0) Transformer inference engine.
+//! Pure fixed-point (`Fix16` + Q8_0/Q4_0) Transformer inference engine.
 //!
 //! Architecture matches `llm.asm`'s `03-minigpt-train` (pre-norm RMSNorm,
 //! split-half RoPE, Causal Multi-Head Attention, SwiGLU MLP, tied embeddings)
-//! with row-split Q8_0 weights and Q8_0 activation + KV-cache quantization
-//! accelerated by 8086 quarter-squares matmul, quantization, and vector kernels.
+//! with row-split Q8_0 or Q4_0 weights, optional byte-level BPE-256 vocabulary,
+//! and Q8_0 activation + KV-cache quantization accelerated by 8086 LUT matmul,
+//! quantization, and vector kernels.
 //!
 //! Compiled both into `GPT.COM` (for `wasm32v1-none` -> 8086) and natively
 //! inside host tests to verify bit-exact parity under Unicorn.
@@ -20,23 +21,31 @@ use wasm86_sdk::fixed::Fix16;
 
 /// Header magic `"GPT8"`.
 pub const MAGIC: u32 = 0x3854_5047;
-/// Binary format version.
-pub const VERSION: u16 = 1;
+/// Binary format version 1 (raw-byte vocab, Q8_0 weights).
+pub const VERSION_V1: u16 = 1;
+/// Binary format version 2 (feature flags for Q4_0 weights and BPE vocab).
+pub const VERSION_V2: u16 = 2;
+/// Header v2 flag bit 0: weights are row-split Q4_0 instead of Q8_0.
+pub const FLAG_Q4: u16 = 1;
+/// Header v2 flag bit 1: vocab table stores `[len: u8, bytes: [u8; len]]` BPE tokens.
+pub const FLAG_BPE: u16 = 2;
 /// Fixed header size in bytes.
 pub const HEADER_SIZE: usize = 64;
-/// Weights per Q8_0 quantization block.
+/// Weights per quantization block.
 pub const BLOCK_SIZE: usize = 32;
 
 /// Maximum model embedding dimension supported by the static scratch buffers.
-pub const MAX_DIM: usize = 64;
+pub const MAX_DIM: usize = 128;
 /// Maximum SwiGLU hidden dimension supported by the static scratch buffers.
 pub const MAX_HIDDEN: usize = 256;
 /// Maximum sequence / context length.
 pub const MAX_SEQ: usize = 128;
-/// Maximum vocabulary size (single-byte characters).
+/// Maximum vocabulary size.
 pub const MAX_VOCAB: usize = 256;
 /// Maximum `head_dim / 2`.
 pub const MAX_HALF_HD: usize = 16;
+/// Maximum total bytes across all token strings in the vocabulary table.
+pub const MAX_TOK_BUF: usize = 1024;
 const MAX_H_BLOCKS: usize = MAX_HIDDEN / BLOCK_SIZE;
 
 /// Read-only view of a `.gpt8` binary (far DOS memory on 8086, slice on host).
@@ -47,8 +56,9 @@ pub trait Mem {
         self.read_u16(addr) as u32 | ((self.read_u16(addr + 2) as u32) << 16)
     }
     fn read_bytes(&self, addr: u32, dst: &mut [u8]);
-    fn q8_matmul(
+    fn matmul(
         &self,
+        is_q4: bool,
         w_addr: u32,
         m: usize,
         k: usize,
@@ -70,6 +80,7 @@ pub trait KvStore {
 /// Parsed `.gpt8` model header.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    pub flags: u16,
     pub vocab: usize,
     pub dim: usize,
     pub hidden_dim: usize,
@@ -87,66 +98,105 @@ pub struct Config {
 }
 
 impl Config {
-    /// Parses and validates a 64-byte `.gpt8` header.
-    #[inline(never)]
-    pub fn parse_header(hdr: &[u8; HEADER_SIZE]) -> Result<Self, &'static str> {
-        let u16_at = |o: usize| u16::from_le_bytes([hdr[o], hdr[o + 1]]);
-        let u32_at = |o: usize| u32::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]);
-
-        let vocab = u16_at(8) as usize;
-        let dim = u16_at(10) as usize;
-        let hidden_dim = u16_at(12) as usize;
-        let n_layers = u16_at(14) as usize;
-        let n_heads = u16_at(16) as usize;
-        let max_seq = u16_at(18) as usize;
-        let ok = u32_at(0) == MAGIC
-            && u16_at(4) == VERSION
-            && vocab > 0
-            && vocab <= MAX_VOCAB
-            && dim > 0
-            && dim <= MAX_DIM
-            && dim % BLOCK_SIZE == 0
-            && hidden_dim > 0
-            && hidden_dim <= MAX_HIDDEN
-            && hidden_dim % BLOCK_SIZE == 0
-            && n_layers > 0
-            && n_heads > 0
-            && dim % n_heads == 0
-            && max_seq > 0
-            && max_seq <= MAX_SEQ;
-        if !ok {
-            return Err("bad GPT8 header");
+    /// Zero-initialized config.
+    pub const fn zeroed() -> Self {
+        Self {
+            flags: 0,
+            vocab: 0,
+            dim: 0,
+            hidden_dim: 0,
+            n_layers: 0,
+            n_heads: 0,
+            head_dim: 0,
+            max_seq: 0,
+            rms_eps_q16: 0,
+            off_tok_emb: 0,
+            off_layers: 0,
+            layer_stride: 0,
+            off_final_ln: 0,
+            total_bytes: 0,
+            off_rope_freq: 0,
         }
-        let head_dim = dim / n_heads;
-        if head_dim % 2 != 0 || head_dim > 32 {
-            return Err("bad head_dim");
-        }
-        Ok(Self {
-            vocab,
-            dim,
-            hidden_dim,
-            n_layers,
-            n_heads,
-            head_dim,
-            max_seq,
-            rms_eps_q16: u32_at(20) as i32,
-            off_tok_emb: u32_at(24),
-            off_layers: u32_at(28),
-            layer_stride: u32_at(32),
-            off_final_ln: u32_at(36),
-            total_bytes: u32_at(40),
-            off_rope_freq: u32_at(44),
-        })
     }
 
-    /// Reads the header directly from a [`Mem`] source.
+    /// Returns true if the checkpoint uses row-split Q4_0 weights.
+    pub fn is_q4(&self) -> bool {
+        self.flags & FLAG_Q4 != 0
+    }
+
+    /// Returns true if the checkpoint uses a BPE variable-length token table.
+    pub fn is_bpe(&self) -> bool {
+        self.flags & FLAG_BPE != 0
+    }
+
+    /// Byte stride of one row of `k` quantized weights.
+    pub fn row_bytes(&self, k: usize) -> u32 {
+        let nb = k >> 5;
+        (if self.is_q4() { k >> 1 } else { k } + nb * 2) as u32
+    }
+
+    /// Parses and validates a 64-byte `.gpt8` header (v1 or v2) into `self`.
     #[inline(never)]
-    pub fn from_mem<M: Mem>(mem: &M) -> Result<Self, &'static str> {
-        let mut hdr = [0u8; HEADER_SIZE];
-        for i in 0..HEADER_SIZE {
-            hdr[i] = mem.read_u8(i as u32);
+    pub fn parse_header(&mut self, hdr: &[u8; HEADER_SIZE]) -> bool {
+        let mut u = [0u32; 12];
+        for (dst, c) in u.iter_mut().zip(hdr.chunks_exact(4)) {
+            *dst = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
-        Self::parse_header(&hdr)
+        let ver = u[1] as u16;
+        let raw_flags = (u[1] >> 16) as u16;
+        let flags = if ver == VERSION_V1 {
+            0
+        } else if ver == VERSION_V2 && (raw_flags & !(FLAG_Q4 | FLAG_BPE)) == 0 {
+            raw_flags
+        } else {
+            return false;
+        };
+        let vocab = (u[2] & 0xFFFF) as usize;
+        let dim = (u[2] >> 16) as usize;
+        let hidden_dim = (u[3] & 0xFFFF) as usize;
+        let n_layers = (u[3] >> 16) as usize;
+        let n_heads = (u[4] & 0xFFFF) as usize;
+        let max_seq = (u[4] >> 16) as usize;
+        let bad = (u[0] != MAGIC)
+            | (vocab.wrapping_sub(1) >= MAX_VOCAB)
+            | (dim.wrapping_sub(1) >= MAX_DIM)
+            | ((dim & 31) != 0)
+            | (hidden_dim.wrapping_sub(1) >= MAX_HIDDEN)
+            | ((hidden_dim & 31) != 0)
+            | (n_layers == 0)
+            | (n_heads == 0)
+            | (max_seq.wrapping_sub(1) >= MAX_SEQ);
+        if bad || dim % n_heads != 0 {
+            return false;
+        }
+        let head_dim = dim / n_heads;
+        if ((head_dim & 1) != 0) | (head_dim > 32) {
+            return false;
+        }
+        self.flags = flags;
+        self.vocab = vocab;
+        self.dim = dim;
+        self.hidden_dim = hidden_dim;
+        self.n_layers = n_layers;
+        self.n_heads = n_heads;
+        self.head_dim = head_dim;
+        self.max_seq = max_seq;
+        self.rms_eps_q16 = u[5] as i32;
+        self.off_tok_emb = u[6];
+        self.off_layers = u[7];
+        self.layer_stride = u[8];
+        self.off_final_ln = u[9];
+        self.total_bytes = u[10];
+        self.off_rope_freq = u[11];
+        true
+    }
+
+    /// Reads the header directly from a [`Mem`] source into `self`.
+    #[inline(never)]
+    pub fn load_from_mem<M: Mem>(&mut self, mem: &M) -> bool {
+        let mut hdr = [0u8; HEADER_SIZE];
+        mem.read_bytes(0, &mut hdr);
+        self.parse_header(&hdr)
     }
 
     /// Exact byte size required for the quantized KV cache.
@@ -170,11 +220,11 @@ impl Config {
     }
 }
 
-/// Reusable activation buffers and vocab tables (~5.5 KB, all-zero so it stays in BSS).
+/// Reusable activation buffers and vocab tables (~8.8 KB, all-zero so it stays in BSS).
 pub struct State {
-    pub id_to_byte: [u8; MAX_VOCAB],
-    /// Stores `token_id + 1`, with `0` meaning not in vocabulary (keeps `State` in BSS).
-    pub byte_to_id_plus1: [u8; 256],
+    pub tok_buf: [u8; MAX_TOK_BUF],
+    pub tok_off: [u16; MAX_VOCAB],
+    pub tok_len: [u8; MAX_VOCAB],
     pub rope_freq: [u32; MAX_HALF_HD],
     pub x: [Fix16; MAX_DIM],
     pub xb: [Fix16; MAX_DIM],
@@ -194,8 +244,9 @@ impl State {
     /// Zero-initialized state suitable for static BSS storage.
     pub const fn zeroed() -> Self {
         Self {
-            id_to_byte: [0; MAX_VOCAB],
-            byte_to_id_plus1: [0; 256],
+            tok_buf: [0; MAX_TOK_BUF],
+            tok_off: [0; MAX_VOCAB],
+            tok_len: [0; MAX_VOCAB],
             rope_freq: [0; MAX_HALF_HD],
             x: [Fix16::ZERO; MAX_DIM],
             xb: [Fix16::ZERO; MAX_DIM],
@@ -214,28 +265,78 @@ impl State {
 
     /// Loads vocabulary tables and RoPE turn frequencies from the model.
     #[inline(never)]
-    pub fn load_tables<M: Mem>(&mut self, cfg: &Config, mem: &M) {
-        self.byte_to_id_plus1 = [0; 256];
+    pub fn load_tables<M: Mem>(&mut self, cfg: &Config, mem: &M) -> bool {
+        let mut src = HEADER_SIZE as u32;
+        let mut dst = 0usize;
+        let is_bpe = cfg.is_bpe();
         for id in 0..cfg.vocab {
-            let b = mem.read_u8((HEADER_SIZE + id) as u32);
-            self.id_to_byte[id] = b;
-            self.byte_to_id_plus1[b as usize] = (id as u8).wrapping_add(1);
+            let len = if is_bpe {
+                let l = mem.read_u8(src) as usize;
+                src += 1;
+                l
+            } else {
+                1
+            };
+            if (len.wrapping_sub(1) >= 16) | (dst + len > MAX_TOK_BUF) {
+                return false;
+            }
+            self.tok_off[id] = dst as u16;
+            self.tok_len[id] = len as u8;
+            for _ in 0..len {
+                self.tok_buf[dst] = mem.read_u8(src);
+                src += 1;
+                dst += 1;
+            }
         }
-        let half_hd = cfg.head_dim / 2;
+        let half_hd = cfg.head_dim >> 1;
         for i in 0..half_hd {
             self.rope_freq[i] = mem.read_u32(cfg.off_rope_freq + (i as u32) * 4);
         }
+        true
     }
 
-    /// Encodes a byte into a token ID, if present in the vocabulary.
-    pub fn encode_byte(&self, b: u8) -> Option<usize> {
-        let p1 = self.byte_to_id_plus1[b as usize];
-        (p1 != 0).then_some((p1 - 1) as usize)
+    /// Returns the decoded byte sequence for `id`.
+    #[inline(never)]
+    pub fn token_bytes(&self, id: usize) -> &[u8] {
+        let off = self.tok_off[id] as usize;
+        let len = self.tok_len[id] as usize;
+        &self.tok_buf[off..off + len]
     }
 
-    /// Decodes a token ID to its ASCII/CP437 byte.
-    pub fn decode_id(&self, id: usize) -> u8 {
-        self.id_to_byte[id]
+    /// Encodes `input` into token IDs via greedy longest-match over `0..vocab`.
+    #[inline(never)]
+    pub fn encode_prompt(&self, vocab: usize, input: &[u8], out_ids: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        let in_len = input.len();
+        while i < in_len && n < out_ids.len() {
+            let mut best_id = 0usize;
+            let mut best_len = 0usize;
+            let mut id = 0usize;
+            while id < vocab {
+                let len = self.tok_len[id] as usize;
+                if len > best_len && i + len <= in_len {
+                    let off = self.tok_off[id] as usize;
+                    let mut j = 0usize;
+                    while j < len && self.tok_buf[off + j] == input[i + j] {
+                        j += 1;
+                    }
+                    if j == len {
+                        best_len = len;
+                        best_id = id;
+                    }
+                }
+                id += 1;
+            }
+            if best_len > 0 {
+                out_ids[n] = best_id as u8;
+                n += 1;
+                i += best_len;
+            } else {
+                i += 1;
+            }
+        }
+        n
     }
 }
 
@@ -357,37 +458,46 @@ fn quantize_blocks(src: &[Fix16], xq: &mut [i8], sx_mant: &mut [u16], sx_exp: &m
     }
 }
 
-/// Row-split Q8_0 matrix-vector multiply: `out[0..m] = W[m, k] * x` using
-/// quantized activations already stored in `st.xq`/`sx_mant`/`sx_exp`.
+/// Row-split Q8_0 or Q4_0 matrix-vector multiply: `out[0..m] = W[m, k] * x`
+/// using quantized activations already stored in `st.xq`/`sx_mant`/`sx_exp`.
 #[inline(never)]
-fn matmul_q8<M: Mem>(mem: &M, w_addr: u32, m: usize, k: usize, st: &mut State, out_kind: u8) {
-    let nb = k / BLOCK_SIZE;
-    let out = match out_kind {
-        0 => &mut st.q[..m],
-        1 => &mut st.k[..m],
-        2 => &mut st.v[..m],
-        3 => &mut st.gate[..m],
-        4 => &mut st.up[..m],
-        _ => &mut st.logits[..m],
+fn matmul_w<M: Mem>(mem: &M, is_q4: bool, w_addr: u32, m: usize, k: usize, st: &mut State, out_kind: u8) {
+    let nb = k >> 5;
+    let out: &mut [Fix16] = match out_kind {
+        0 => &mut st.q,
+        1 => &mut st.k,
+        2 => &mut st.v,
+        3 => &mut st.gate,
+        4 => &mut st.up,
+        _ => &mut st.logits,
     };
-    mem.q8_matmul(w_addr, m, k, &st.xq[..k], &st.sx_mant[..nb], &st.sx_exp[..nb], out);
+    mem.matmul(is_q4, w_addr, m, k, &st.xq[..k], &st.sx_mant[..nb], &st.sx_exp[..nb], &mut out[..m]);
 }
 
-/// Dequantizes row `row` of a row-split Q8_0 matrix into `out[0..k]` (`Fix16`).
+/// Dequantizes row `row` of a row-split Q8_0 or Q4_0 matrix into `out[0..k]` (`Fix16`).
 #[inline(never)]
-fn dequant_row_q8<M: Mem>(mem: &M, w_addr: u32, row: usize, k: usize, out: &mut [Fix16]) {
-    let nb = k / BLOCK_SIZE;
-    let row_len = k + nb * 2;
+fn dequant_row<M: Mem>(mem: &M, is_q4: bool, w_addr: u32, row: usize, k: usize, out: &mut [Fix16]) {
+    let nb = k >> 5;
+    let data_bytes = if is_q4 { k >> 1 } else { k };
+    let row_len = data_bytes + nb * 2;
     let row_addr = w_addr + (row as u32) * (row_len as u32);
-    let mut row_buf = [0u8; MAX_DIM + 4];
+    let mut row_buf = [0u8; MAX_DIM + (MAX_DIM / BLOCK_SIZE) * 2];
     mem.read_bytes(row_addr, &mut row_buf[..row_len]);
     for b in 0..nb {
-        let so = k + b * 2;
-        let sw = u16::from_le_bytes([row_buf[so], row_buf[so + 1]]) as i32;
-        let off = b * BLOCK_SIZE;
-        for i in 0..BLOCK_SIZE {
-            let q = row_buf[off + i] as i8 as i32;
-            out[off + i] = Fix16((q * sw) >> 4);
+        let so = data_bytes + b * 2;
+        let sw = (row_buf[so] as u16 | ((row_buf[so + 1] as u16) << 8)) as i32;
+        let ooff = b << 5;
+        let mut i = 0usize;
+        while i < BLOCK_SIZE {
+            let v = if is_q4 {
+                let byte = row_buf[(b << 4) + (i >> 1)];
+                let nib = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+                ((nib as i32) - 8) * sw
+            } else {
+                ((row_buf[ooff + i] as i8 as i32) * sw) >> 4
+            };
+            out[ooff + i] = Fix16(v);
+            i += 1;
         }
     }
 }
@@ -414,13 +524,7 @@ fn rmsnorm<M: Mem>(mem: &M, norm_addr: u32, x: &[Fix16], out: &mut [Fix16], d: u
         let a = xi.0.unsigned_abs() >> pre_shift;
         ss += a * a;
     }
-    let avg = if d == 32 {
-        ss >> 5
-    } else if d == 64 {
-        ss >> 6
-    } else {
-        ss / d as u32
-    };
+    let avg = ss / d as u32;
     let mean_sq = match pre_shift {
         4 => (avg >> 8) as i32,
         8 => avg as i32,
@@ -605,9 +709,10 @@ pub fn forward<M: Mem, K: KvStore>(
 ) {
     let d = cfg.dim;
     let ff = cfg.hidden_dim;
-    let d_row = (d + (d / BLOCK_SIZE) * 2) as u32;
+    let is_q4 = cfg.is_q4();
+    let d_row = cfg.row_bytes(d);
 
-    dequant_row_q8(mem, cfg.off_tok_emb, token, d, &mut st.x);
+    dequant_row(mem, is_q4, cfg.off_tok_emb, token, d, &mut st.x);
 
     for layer in 0..cfg.n_layers {
         let mut p = cfg.off_layers + (layer as u32) * cfg.layer_stride;
@@ -628,33 +733,33 @@ pub fn forward<M: Mem, K: KvStore>(
 
         rmsnorm(mem, ln1, &st.x, &mut st.xb, d, cfg.rms_eps_q16);
         quantize_blocks(&st.xb, &mut st.xq, &mut st.sx_mant, &mut st.sx_exp, d);
-        matmul_q8(mem, wq, d, d, st, 0);
-        matmul_q8(mem, wk, d, d, st, 1);
-        matmul_q8(mem, wv, d, d, st, 2);
+        matmul_w(mem, is_q4, wq, d, d, st, 0);
+        matmul_w(mem, is_q4, wk, d, d, st, 1);
+        matmul_w(mem, is_q4, wv, d, d, st, 2);
 
         apply_rope(&mut st.q, cfg.n_heads, cfg.head_dim, pos, &st.rope_freq);
         apply_rope(&mut st.k, cfg.n_heads, cfg.head_dim, pos, &st.rope_freq);
         attend_layer(cfg, kv, st, layer, pos);
 
         quantize_blocks(&st.xb, &mut st.xq, &mut st.sx_mant, &mut st.sx_exp, d);
-        matmul_q8(mem, wo, d, d, st, 0);
+        matmul_w(mem, is_q4, wo, d, d, st, 0);
         vec_add(&mut st.x, &st.q, d);
 
         rmsnorm(mem, ln2, &st.x, &mut st.xb, d, cfg.rms_eps_q16);
         quantize_blocks(&st.xb, &mut st.xq, &mut st.sx_mant, &mut st.sx_exp, d);
-        matmul_q8(mem, wgate, ff, d, st, 3);
-        matmul_q8(mem, wup, ff, d, st, 4);
+        matmul_w(mem, is_q4, wgate, ff, d, st, 3);
+        matmul_w(mem, is_q4, wup, ff, d, st, 4);
         silu_mul(&mut st.gate, &st.up, ff);
 
         quantize_blocks(&st.gate, &mut st.xq, &mut st.sx_mant, &mut st.sx_exp, ff);
-        matmul_q8(mem, wdown, d, ff, st, 0);
+        matmul_w(mem, is_q4, wdown, d, ff, st, 0);
         vec_add(&mut st.x, &st.q, d);
     }
 
     if compute_logits {
         rmsnorm(mem, cfg.off_final_ln, &st.x, &mut st.xb, d, cfg.rms_eps_q16);
         quantize_blocks(&st.xb, &mut st.xq, &mut st.sx_mant, &mut st.sx_exp, d);
-        matmul_q8(mem, cfg.off_tok_emb, cfg.vocab, d, st, 5);
+        matmul_w(mem, is_q4, cfg.off_tok_emb, cfg.vocab, d, st, 5);
     }
 }
 
@@ -664,12 +769,13 @@ pub fn forward<M: Mem, K: KvStore>(
 /// scaling, softmax, min-p (`0.0625 * max_p`) truncation, and xorshift32 sampling.
 #[inline(never)]
 pub fn sample(logits: &mut [Fix16], vocab: usize, temp: Fix16, rng: &mut u32) -> usize {
+    let ls = &mut logits[..vocab];
     if temp.0 <= 0 {
         let mut best_i = 0;
-        let mut best_v = logits[0];
-        for i in 1..vocab {
-            if logits[i] > best_v {
-                best_v = logits[i];
+        let mut best_v = ls[0];
+        for (i, &v) in ls.iter().enumerate().skip(1) {
+            if v > best_v {
+                best_v = v;
                 best_i = i;
             }
         }
@@ -677,26 +783,25 @@ pub fn sample(logits: &mut [Fix16], vocab: usize, temp: Fix16, rng: &mut u32) ->
     }
 
     let inv_t = inv_pos(temp);
-    for i in 0..vocab {
-        logits[i] = fmul(logits[i], inv_t);
+    for v in ls.iter_mut() {
+        *v = fmul(*v, inv_t);
     }
-    softmax(logits, vocab);
+    softmax(ls, vocab);
 
     // Min-p truncation (keep probabilities >= max_p / 16) suppresses tail noise cleanly.
     let mut max_p = 0i32;
-    for i in 0..vocab {
-        if logits[i].0 > max_p {
-            max_p = logits[i].0;
+    for &v in ls.iter() {
+        if v.0 > max_p {
+            max_p = v.0;
         }
     }
     let cutoff = max_p >> 4;
     let mut total = 0u32;
-    for i in 0..vocab {
-        let p = logits[i].0;
-        if p < cutoff {
-            logits[i] = Fix16::ZERO;
+    for v in ls.iter_mut() {
+        if v.0 < cutoff {
+            *v = Fix16::ZERO;
         } else {
-            total = total.saturating_add(p as u32);
+            total = total.saturating_add(v.0 as u32);
         }
     }
     if total == 0 {
@@ -710,8 +815,8 @@ pub fn sample(logits: &mut [Fix16], vocab: usize, temp: Fix16, rng: &mut u32) ->
     *rng = x;
     let target = x % total;
     let mut cdf = 0u32;
-    for i in 0..vocab {
-        cdf += logits[i].0 as u32;
+    for (i, &v) in ls.iter().enumerate() {
+        cdf += v.0 as u32;
         if target < cdf {
             return i;
         }

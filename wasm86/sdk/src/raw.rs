@@ -79,6 +79,8 @@ extern "C" {
     pub fn i8_saxpy_far(seg: i32, off: i32, scale: i32, acc_ptr: *mut i32, len: i32);
     /// Row-split Q8_0 matrix-vector multiply using an 8-word parameter block in linear memory.
     pub fn q8_matmul_far(params_ptr: *const u16);
+    /// Row-split Q4_0 matrix-vector multiply using an 8-word parameter block in linear memory.
+    pub fn q4_matmul_far(params_ptr: *const u16);
     /// Quantizes `len` `Q16.16` `i32` values at `src` into symmetric `i8` (`[-127, 127]`) at `dst`,
     /// returning `(exp << 16) | mant`.
     pub fn q8_quantize(src: *const i32, dst: *mut i8, len: i32) -> i32;

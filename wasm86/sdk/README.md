@@ -32,7 +32,7 @@ fn main() {
 | `video` | BIOS modes, text cells and cursor, vertical retrace, palette, mode `13h` pixels and blits |
 | `speaker` | PC speaker tones |
 | `port` | 8-bit `IN`/`OUT` |
-| `far` | Byte, word, bulk read/write, and Q8_0 quantized vector/matrix kernels over `segment:offset` |
+| `far` | Byte, word, bulk read/write, and Q8_0/Q4_0 quantized vector/matrix kernels over `segment:offset` |
 | `fixed` | `Fix16` Q16.16 fixed-point numbers (`sqrt`, `exp`, `ln`, table-based sine and cosine) |
 | `raw` | The host function declarations the other modules wrap |
 

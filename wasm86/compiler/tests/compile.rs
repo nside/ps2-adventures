@@ -514,7 +514,7 @@ fn emulated_selftest_exe() {
 
 /// Runs `gpt.exe` (optimized and unoptimized) under Unicorn and verifies its
 /// generated output matches `gpt.com` bit-for-bit (exercising PSP cmdline,
-/// far allocations, and Q8 matmul/quantize with SS != DS).
+/// far allocations, and Q4/Q8 matmul/quantize with SS != DS).
 #[test]
 #[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
 fn emulated_gpt_exe() {
@@ -577,4 +577,217 @@ fn emulated_large_exe_over_64k() {
     let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let expected = format!("{:016x} /TAG OK\n", expected_large_exe_hash());
     assert_eq!(actual, expected);
+}
+
+/// Verifies `q4_matmul_far` under Unicorn against the exact host reference formula
+/// across multiple row counts, dimensions (`k = 32, 64, 96`), positive/negative
+/// dots, non-zero offsets, zero scales, and positive/negative shift exponents.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_q4_matmul() {
+    fn ref_q4_matmul(
+        w_bytes: &[u8],
+        m: usize,
+        k: usize,
+        xq: &[i8],
+        sx_mant: &[u16],
+        sx_exp: &[u8],
+    ) -> Vec<i32> {
+        let nb = k / 32;
+        let stride = k / 2 + nb * 2;
+        let mut out = vec![0i32; m];
+        for r in 0..m {
+            let row = &w_bytes[r * stride..(r + 1) * stride];
+            let mut acc = 0i32;
+            for b in 0..nb {
+                let sx = sx_mant[b] as u32;
+                let sw = u16::from_le_bytes([row[k / 2 + b * 2], row[k / 2 + b * 2 + 1]]) as u32;
+                let pair = (sw * sx) >> 16;
+                if pair == 0 {
+                    continue;
+                }
+                let mut dot = 0i32;
+                for i in 0..16 {
+                    let byte = row[b * 16 + i];
+                    let w0 = (byte & 0x0F) as i32 - 8;
+                    let w1 = (byte >> 4) as i32 - 8;
+                    dot += w0 * (xq[b * 32 + i * 2] as i32);
+                    dot += w1 * (xq[b * 32 + i * 2 + 1] as i32);
+                }
+                if dot == 0 {
+                    continue;
+                }
+                let neg = dot < 0;
+                let prod = (dot.unsigned_abs()) * pair;
+                let shift_r = sx_exp[b] as i32 - 16;
+                let mag = if shift_r == 0 {
+                    prod
+                } else if shift_r > 0 {
+                    if shift_r >= 32 {
+                        0
+                    } else {
+                        prod >> (shift_r as u32)
+                    }
+                } else {
+                    prod << ((-shift_r) as u32)
+                };
+                let term = if neg { (mag as i32).wrapping_neg() } else { mag as i32 };
+                acc = acc.wrapping_add(term);
+            }
+            out[r] = acc;
+        }
+        out
+    }
+
+    // Build deterministic test inputs covering k=32, 64, 96 and edge scales/exponents.
+    let mut x = 0x9E37_79B9u32;
+    let mut next_u32 = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let mut expected_hash = 0xCBF2_9CE4_8422_2325u64;
+    let mut fnv = |v: i32| {
+        let mut b = v as u32;
+        for _ in 0..4 {
+            expected_hash ^= (b & 0xFF) as u64;
+            expected_hash = expected_hash.wrapping_mul(0x0000_0100_0000_01B3);
+            b >>= 8;
+        }
+    };
+    for &(m, k) in &[(4usize, 32usize), (3, 64), (5, 96)] {
+        let nb = k / 32;
+        let stride = k / 2 + nb * 2;
+        let mut w = vec![0u8; m * stride];
+        for r in 0..m {
+            for i in 0..(k / 2) {
+                let w0 = ((next_u32() % 15) as i8) - 7;
+                let w1 = ((next_u32() % 15) as i8) - 7;
+                w[r * stride + i] = ((w0 + 8) as u8) | (((w1 + 8) as u8) << 4);
+            }
+            for b in 0..nb {
+                let sw: u16 = if r == 1 && b == 0 { 0 } else { (next_u32() & 0x7FFF) as u16 };
+                w[r * stride + k / 2 + b * 2] = sw as u8;
+                w[r * stride + k / 2 + b * 2 + 1] = (sw >> 8) as u8;
+            }
+        }
+        let mut xq = vec![0i8; k];
+        for xi in &mut xq {
+            *xi = ((next_u32() % 255) as i32 - 127) as i8;
+        }
+        let sx_mant: Vec<u16> =
+            (0..nb).map(|b| if b == 2 { 0 } else { 30_000 + (b as u16) * 5_000 }).collect();
+        let sx_exp: Vec<u8> = (0..nb).map(|b| [14u8, 16, 20, 24][b & 3]).collect();
+        for v in ref_q4_matmul(&w, m, k, &xq, &sx_mant, &sx_exp) {
+            fnv(v);
+        }
+    }
+
+    let source = r#"#![no_std]
+#![no_main]
+#[link(wasm_import_module = "wasm86")]
+extern "C" {
+    fn print_bytes(ptr: *const u8, len: usize);
+    fn linear_seg() -> i32;
+    fn q4_matmul_far(params_ptr: *const u16);
+    fn exit(code: i32) -> !;
+}
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! { unsafe { exit(255) } }
+
+#[no_mangle]
+pub extern "C" fn _start() {
+    let mut x = 0x9E37_79B9u32;
+    let mut next_u32 = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let seg = unsafe { linear_seg() } as u16;
+    let mut w_buf = [0u8; 320];
+    let mut xq = [0i8; 96];
+    let mut sx_mant = [0u16; 3];
+    let mut sx_exp = [0u8; 3];
+    let mut out = [0i32; 5];
+    let cases = [(4usize, 32usize), (3, 64), (5, 96)];
+    for &(m, k) in &cases {
+        let nb = k / 32;
+        let stride = k / 2 + nb * 2;
+        // Place weights at a non-zero offset inside w_buf to test unaligned w_off.
+        let base_off = 5usize;
+        for r in 0..m {
+            for i in 0..(k / 2) {
+                let w0 = ((next_u32() % 15) as i8) - 7;
+                let w1 = ((next_u32() % 15) as i8) - 7;
+                w_buf[base_off + r * stride + i] = ((w0 + 8) as u8) | (((w1 + 8) as u8) << 4);
+            }
+            for b in 0..nb {
+                let sw: u16 = if r == 1 && b == 0 { 0 } else { (next_u32() & 0x7FFF) as u16 };
+                w_buf[base_off + r * stride + k / 2 + b * 2] = sw as u8;
+                w_buf[base_off + r * stride + k / 2 + b * 2 + 1] = (sw >> 8) as u8;
+            }
+        }
+        for i in 0..k {
+            xq[i] = ((next_u32() % 255) as i32 - 127) as i8;
+        }
+        let exps = [14u8, 16, 20, 24];
+        for b in 0..nb {
+            sx_mant[b] = if b == 2 { 0 } else { 30_000 + (b as u16) * 5_000 };
+            sx_exp[b] = exps[b & 3];
+        }
+        let ptr = w_buf.as_ptr() as usize + base_off;
+        let w_seg = seg.wrapping_add((ptr >> 4) as u16);
+        let w_off = (ptr & 0xF) as u16;
+        let params: [u16; 8] = [
+            w_seg,
+            w_off,
+            m as u16,
+            k as u16,
+            xq.as_ptr() as u16,
+            sx_mant.as_ptr() as u16,
+            sx_exp.as_ptr() as u16,
+            out.as_mut_ptr() as u16,
+        ];
+        unsafe { q4_matmul_far(params.as_ptr()) };
+        for r in 0..m {
+            let mut b = out[r] as u32;
+            for _ in 0..4 {
+                h ^= (b & 0xFF) as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                b >>= 8;
+            }
+        }
+    }
+    let hex = b"0123456789abcdef";
+    let mut msg = [0u8; 17];
+    for i in 0..16 {
+        msg[i] = hex[((h >> ((15 - i) * 4)) & 0xF) as usize];
+    }
+    msg[16] = b'\n';
+    unsafe { print_bytes(msg.as_ptr(), msg.len()) };
+}
+"#;
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let tools = Toolchain::detect();
+    let dir = out_dir("emulated_q4_matmul");
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, source).unwrap();
+    let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools).unwrap();
+    let expected = format!("{expected_hash:016x}\n");
+    for (label, options) in [("optimized", Options::default()), ("unoptimized", no_peephole())] {
+        let asm = wasm86::translate(&wasm, &options).unwrap();
+        let com = dir.join(format!("q4-{label}.com"));
+        wasm86::assemble(&asm, &com, &tools).unwrap();
+        let out = Command::new(&python)
+            .arg(root().join("tools/dosemu.py"))
+            .arg(&com)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+        assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+        let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert_eq!(actual, expected, "{label} q4_matmul_far disagrees with host reference");
+    }
 }

@@ -93,6 +93,40 @@ pub fn i8_saxpy(seg: u16, off: u16, scale: i32, acc: &mut [i32]) {
     unsafe { raw::i8_saxpy_far(seg as i32, off as i32, scale, acc.as_mut_ptr(), acc.len() as i32) }
 }
 
+#[allow(unknown_lints, clippy::too_many_arguments, clippy::manual_is_multiple_of)]
+#[inline(never)]
+fn matmul_params(
+    w_seg: u16,
+    w_off: u16,
+    m: usize,
+    k: usize,
+    xq: &[i8],
+    sx_mant: &[u16],
+    sx_exp: &[u8],
+    out: &mut [i32],
+) -> [u16; 8] {
+    let nb = k / 32;
+    assert!(
+        k > 0
+            && k <= 512
+            && (k & 31) == 0
+            && xq.len() >= k
+            && sx_mant.len() >= nb
+            && sx_exp.len() >= nb
+            && out.len() >= m
+    );
+    [
+        w_seg,
+        w_off,
+        m as u16,
+        k as u16,
+        xq.as_ptr() as u16,
+        sx_mant.as_ptr() as u16,
+        sx_exp.as_ptr() as u16,
+        out.as_mut_ptr() as u16,
+    ]
+}
+
 /// Row-split Q8_0 matrix-vector multiply (`out[0..m] = W[m, k] * xq`), where
 /// each row of `W` at `w_seg:w_off` stores `k` signed `i8` weights followed by
 /// `k / 32` little-endian `u16` scales (`scale * 2^20`), and `out` receives
@@ -100,7 +134,7 @@ pub fn i8_saxpy(seg: u16, off: u16, scale: i32, acc: &mut [i32]) {
 ///
 /// `w_off` should be normalized (`< 16`) and `k` must be a non-zero multiple of 32 (`<= 512`).
 /// Both weights and `xq` must lie in `[-127, 127]` (symmetric Q8_0 range).
-#[allow(unknown_lints, clippy::too_many_arguments, clippy::manual_is_multiple_of)]
+#[allow(unknown_lints, clippy::too_many_arguments)]
 pub fn q8_matmul(
     w_seg: u16,
     w_off: u16,
@@ -111,28 +145,33 @@ pub fn q8_matmul(
     sx_exp: &[u8],
     out: &mut [i32],
 ) {
-    let nb = k / 32;
-    assert!(
-        k > 0
-            && k <= 512
-            && k % 32 == 0
-            && xq.len() >= k
-            && sx_mant.len() >= nb
-            && sx_exp.len() >= nb
-            && out.len() >= m
-    );
-    let params: [u16; 8] = [
-        w_seg,
-        w_off,
-        m as u16,
-        k as u16,
-        xq.as_ptr() as u16,
-        sx_mant.as_ptr() as u16,
-        sx_exp.as_ptr() as u16,
-        out.as_mut_ptr() as u16,
-    ];
-    // SAFETY: all slices have been bounds-checked above and reside in linear memory.
+    let params = matmul_params(w_seg, w_off, m, k, xq, sx_mant, sx_exp, out);
+    // SAFETY: all slices have been bounds-checked in `matmul_params` and reside in linear memory.
     unsafe { raw::q8_matmul_far(params.as_ptr()) }
+}
+
+/// Row-split Q4_0 matrix-vector multiply (`out[0..m] = W[m, k] * xq`), where
+/// each row of `W` at `w_seg:w_off` stores `k / 2` packed nibble bytes
+/// (`lo = w0 + 8`, `hi = w1 + 8` with `w in [-7, 7]`) followed by `k / 32`
+/// little-endian `u16` Q0.16 scales (`round((amax / 7.0) * 2^16)`), and `out`
+/// receives `Q16.16` (`Fix16`) raw values.
+///
+/// `w_off` should be normalized (`< 16`) and `k` must be a non-zero multiple of 32 (`<= 512`).
+/// `xq` must lie in `[-127, 127]` (symmetric Q8_0 range).
+#[allow(unknown_lints, clippy::too_many_arguments)]
+pub fn q4_matmul(
+    w_seg: u16,
+    w_off: u16,
+    m: usize,
+    k: usize,
+    xq: &[i8],
+    sx_mant: &[u16],
+    sx_exp: &[u8],
+    out: &mut [i32],
+) {
+    let params = matmul_params(w_seg, w_off, m, k, xq, sx_mant, sx_exp, out);
+    // SAFETY: all slices have been bounds-checked in `matmul_params` and reside in linear memory.
+    unsafe { raw::q4_matmul_far(params.as_ptr()) }
 }
 
 /// Quantizes `src` (`Q16.16` raw values) to symmetric `i8` in `[-127, 127]` in

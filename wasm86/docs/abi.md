@@ -96,6 +96,7 @@ Calling convention:
 | `fix16_mul` | `(a, b) -> prod` | Exact Q16.16 fixed-point multiply `((a as i64 * b as i64) >> 16) as i32` |
 | `i8_saxpy_far` | `(seg, off, scale, acc_ptr, len)` | `acc[i] += scale * ((seg:off)[i] as i8)` for `len` elements |
 | `q8_matmul_far` | `(params_ptr)` | Row-split Q8_0 matrix-vector multiply (`k <= 512`, `[-127, 127]`) described by an 8-word parameter block in linear memory |
+| `q4_matmul_far` | `(params_ptr)` | Row-split Q4_0 matrix-vector multiply (`k <= 512`, packed nibbles `w + 8` for `w` in `[-7, 7]`, Q0.16 scales) described by an 8-word parameter block in linear memory |
 | `q8_quantize` | `(src, dst, len) -> (exp << 16) \| mant` | Symmetric Q8_0 quantization of `len` Q16.16 `i32`s into `[-127, 127]` `i8`s |
 | `read_bytes_far` | `(seg, off, dst_ptr, len)` | Copies `len` bytes from `seg:off` into `dst_ptr` in linear memory |
 
