@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["hello", "sysinfo", "fire", "snake", "chip8", "selftest"]
+members = ["hello", "sysinfo", "fire", "snake", "chip8", "gpt", "selftest"]
 exclude = ["chip8/vendor"]
 
 [workspace.dependencies]

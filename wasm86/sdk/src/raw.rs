@@ -63,4 +63,25 @@ extern "C" {
     pub fn file_read(handle: i32, ptr: *mut u8, len: i32) -> i32;
     /// Closes a file handle.
     pub fn file_close(handle: i32);
+    /// Reads up to `len` bytes from `handle` directly into `seg:off`; returns the count or a negated DOS error.
+    pub fn file_read_far(handle: i32, seg: i32, off: i32, len: i32) -> i32;
+    /// Allocates `paragraphs` (16-byte units) of DOS conventional memory (`INT 21h AH=48h`); returns segment or negated error.
+    pub fn dos_alloc(paragraphs: i32) -> i32;
+    /// Frees a DOS conventional memory block allocated by [`dos_alloc`] (`INT 21h AH=49h`).
+    pub fn dos_free(seg: i32);
+    /// Returns the 16-bit segment address of the program's 64 KB linear memory.
+    pub fn linear_seg() -> i32;
+    /// Signed 8-bit dot product of `len` bytes at `seg:off` with `len` bytes at `x_ptr` in linear memory.
+    pub fn dot_i8_far(seg: i32, off: i32, x_ptr: *const i8, len: i32) -> i32;
+    /// Exact Q16.16 fixed-point multiply `((a as i64 * b as i64) >> 16) as i32`.
+    pub fn fix16_mul(a: i32, b: i32) -> i32;
+    /// Accumulates `acc[i] += scale * ((seg:off)[i] as i8)` for `i in 0..len`.
+    pub fn i8_saxpy_far(seg: i32, off: i32, scale: i32, acc_ptr: *mut i32, len: i32);
+    /// Row-split Q8_0 matrix-vector multiply using an 8-word parameter block in linear memory.
+    pub fn q8_matmul_far(params_ptr: *const u16);
+    /// Quantizes `len` `Q16.16` `i32` values at `src` into symmetric `i8` (`[-127, 127]`) at `dst`,
+    /// returning `(exp << 16) | mant`.
+    pub fn q8_quantize(src: *const i32, dst: *mut i8, len: i32) -> i32;
+    /// Copies `len` bytes from far address `seg:off` into `dst_ptr` in linear memory.
+    pub fn read_bytes_far(seg: i32, off: i32, dst_ptr: *mut u8, len: i32);
 }

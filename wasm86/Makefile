@@ -2,7 +2,7 @@ CARGO      ?= cargo
 # Python with the `unicorn` package, for `make selftest`
 UNICORN_PY ?= python3
 OUT_DIR    ?= target/dos
-EXAMPLES   := hello sysinfo fire snake chip8 selftest
+EXAMPLES   := hello sysinfo fire snake chip8 gpt selftest
 WASM86     := target/release/wasm86
 
 .PHONY: all build test selftest lint fmt examples check clean

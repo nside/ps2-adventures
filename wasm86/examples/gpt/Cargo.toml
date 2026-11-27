@@ -1,0 +1,13 @@
+[package]
+name = "gpt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasm86-sdk.workspace = true
+
+[package.metadata.wasm86]
+# State lives in static storage; 8 KB leaves plenty of room in the 64 KB segment
+# for the embedded Q8_0 weights and scratch buffers.
+stack-size = 8192

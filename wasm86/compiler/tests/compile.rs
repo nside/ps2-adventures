@@ -12,7 +12,7 @@ use wasm86::{Error, Options, Toolchain};
 #[path = "../../examples/selftest/src/checks.rs"]
 mod checks;
 
-const EXAMPLES: [&str; 6] = ["hello", "sysinfo", "fire", "snake", "chip8", "selftest"];
+const EXAMPLES: [&str; 7] = ["hello", "sysinfo", "fire", "snake", "chip8", "gpt", "selftest"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -227,4 +227,31 @@ fn emulated_selftest() {
         let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         assert_eq!(actual, expected, "{label} build disagrees with the host");
     }
+}
+
+/// Runs `gpt` under Unicorn with and without peephole optimization and checks
+/// that both builds exit cleanly and emit identical generated tokens.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_gpt() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = out_dir("emulated_gpt");
+    let mut outputs = Vec::new();
+    for (label, options) in [("optimized", Options::default()), ("unoptimized", no_peephole())] {
+        let com = dir.join(format!("gpt-{label}.com"));
+        build_example("gpt", &options, &com);
+        let out = Command::new(&python)
+            .arg(root().join("tools/dosemu.py"))
+            .arg(&com)
+            .args(["/N", "16", "/T", "7", "/S", "42"])
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+        assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        // Strip the timing trailer line since cycle counts differ between opt and raw builds.
+        let body = text.split("\n\n[").next().unwrap().to_string();
+        assert!(body.contains("ROMEO:\n"), "{label}: unexpected output:\n{text}");
+        outputs.push(body);
+    }
+    assert_eq!(outputs[0], outputs[1], "optimized and unoptimized GPT builds disagree");
 }

@@ -26,14 +26,14 @@ fn main() {
 |---|---|
 | `console` | `Console` writer behind `print!` and `println!` |
 | `process` | `exit` |
-| `dos` | DOS version |
+| `dos` | DOS version, command line, file reading, and conventional far-memory blocks (`FarBlock`) |
 | `bios` | Timer ticks, conventional memory size, model byte, ROM date |
 | `keyboard` | Non-blocking and blocking key reads |
 | `video` | BIOS modes, text cells and cursor, vertical retrace, palette, mode `13h` pixels and blits |
 | `speaker` | PC speaker tones |
 | `port` | 8-bit `IN`/`OUT` |
-| `far` | Byte and word access to any `segment:offset` |
-| `fixed` | `Fix16` Q16.16 fixed-point numbers with table-based sine and cosine |
+| `far` | Byte, word, bulk read/write, and Q8_0 quantized vector/matrix kernels over `segment:offset` |
+| `fixed` | `Fix16` Q16.16 fixed-point numbers (`sqrt`, `exp`, `ln`, table-based sine and cosine) |
 | `raw` | The host function declarations the other modules wrap |
 
 Programs must be built for `wasm32v1-none` and translated by `wasm86`; the

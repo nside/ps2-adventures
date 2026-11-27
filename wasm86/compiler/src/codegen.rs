@@ -363,7 +363,7 @@ pub fn translate(m: &Module, peephole: bool) -> Result<String, String> {
     writeln!(asm, "\nalign 2").unwrap();
     writeln!(asm, "__image_end:").unwrap();
     writeln!(asm, "__stack_bot equ __image_end").unwrap();
-    writeln!(asm, "__stack_top equ __stack_bot + {HW_STACK_BYTES}").unwrap();
+    writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
 
     Ok(asm)
 }

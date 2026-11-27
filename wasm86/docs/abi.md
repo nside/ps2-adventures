@@ -87,7 +87,17 @@ Calling convention:
 | `cmdline` | `(ptr, cap) -> len` | Copies up to `cap` bytes of the command tail at `PSP:81h` |
 | `file_open` | `(path) -> handle` | `INT 21h AX=3D00h` on a NUL-terminated path; returns the handle, or minus the DOS error code |
 | `file_read` | `(handle, ptr, len) -> n` | `INT 21h AH=3Fh`; returns the bytes read, or minus the DOS error code |
+| `file_read_far` | `(handle, seg, off, len) -> n` | `INT 21h AH=3Fh` directly into `seg:off` |
 | `file_close` | `(handle)` | `INT 21h AH=3Eh` |
+| `dos_alloc` | `(paragraphs) -> seg` | `INT 21h AH=48h`; returns the allocated segment, or minus the DOS error code |
+| `dos_free` | `(seg)` | `INT 21h AH=49h` |
+| `linear_seg` | `() -> seg` | Returns `[cs:__mem_seg]`, the 64 KB linear memory segment |
+| `dot_i8_far` | `(seg, off, x_ptr, len) -> sum` | Signed 8-bit dot product of `len` bytes at `seg:off` with `x_ptr` in linear memory |
+| `fix16_mul` | `(a, b) -> prod` | Exact Q16.16 fixed-point multiply `((a as i64 * b as i64) >> 16) as i32` |
+| `i8_saxpy_far` | `(seg, off, scale, acc_ptr, len)` | `acc[i] += scale * ((seg:off)[i] as i8)` for `len` elements |
+| `q8_matmul_far` | `(params_ptr)` | Row-split Q8_0 matrix-vector multiply (`k <= 512`, `[-127, 127]`) described by an 8-word parameter block in linear memory |
+| `q8_quantize` | `(src, dst, len) -> (exp << 16) \| mant` | Symmetric Q8_0 quantization of `len` Q16.16 `i32`s into `[-127, 127]` `i8`s |
+| `read_bytes_far` | `(seg, off, dst_ptr, len)` | Copies `len` bytes from `seg:off` into `dst_ptr` in linear memory |
 
 ## Traps
 

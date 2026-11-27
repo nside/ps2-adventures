@@ -16,13 +16,25 @@ entry:
     mov  ds, ax
     mov  es, ax
     mov  ss, ax
-    mov  sp, __stack_top
+    ; Place the hardware stack after __image_end, clamping at 0xFFFE so large
+    ; .COM images (> 57 KB) never wrap SP back over their own code.
+    mov  ax, __stack_bot
+    add  ax, __stack_size
+    jnc  .sp_ok
+    mov  ax, 0xFFFE
+.sp_ok:
+    mov  sp, ax
     sti
 
     ; Allocate a fresh 64 KB (4096-paragraph) linear memory segment from DOS.
     ; First shrink our own .COM block from 64 KB down to its resident paragraphs
-    ; (including our dedicated 8 KB 8086 stack at __stack_bot..__stack_top).
-    mov  bx, (__stack_top - $$ + 0x100 + 15) >> 4
+    ; (including our hardware stack up to SP, rounded up with carry into 0x1000).
+    mov  bx, ax
+    add  bx, 15
+    rcr  bx, 1
+    shr  bx, 1
+    shr  bx, 1
+    shr  bx, 1
     mov  ah, 0x4A
     int  0x21
     jc   __oom
@@ -81,6 +93,7 @@ __msg_oom:  db "wasm86: insufficient DOS conventional RAM (need 64 KB)", 13, 10,
 __msg_trap: db "wasm86: panic / unreachable trap in Rust program", 13, 10, "$"
 align 2
 __mem_seg:  dw 0
+__qsq_seg:  dw 0
 __tmp64_a:  dq 0
 __tmp64_b:  dq 0
 __tmp64_q:  dq 0
@@ -92,6 +105,10 @@ __tmp64_r:  dq 0
 
 ; __rt_mul32: (DX:AX) * (CX:BX) -> DX:AX (low 32 bits).
 __rt_mul32:
+    test dx, dx
+    jnz  .full
+    jcxz .mul16
+.full:
     push si
     push di
     mov  si, ax                 ; SI = a_lo
@@ -100,15 +117,24 @@ __rt_mul32:
     push ax                     ; result_lo
     mov  ax, si
     mov  si, dx                 ; SI = high(a_lo * b_lo)
+    test cx, cx
+    jz   .no_bhi
     mul  cx                     ; AX = low(a_lo * b_hi)
     add  si, ax
+.no_bhi:
+    test di, di
+    jz   .no_ahi
     mov  ax, di
     mul  bx                     ; AX = low(a_hi * b_lo)
     add  si, ax
+.no_ahi:
     mov  dx, si
     pop  ax
     pop  di
     pop  si
+    ret
+.mul16:
+    mul  bx
     ret
 
 ; __rt_udivrem32: unsigned (DX:AX) / (CX:BX) -> quotient DX:AX, remainder DI:SI.
@@ -240,16 +266,26 @@ __rt_srem32:
     ret
 
 __rt_clz32:                     ; DX:AX -> AX = leading zeros (0..32), DX = 0
-    mov  cx, 32
     xor  bx, bx
+    test dx, dx
+    jnz  .hi
+    mov  dx, ax
+    mov  bx, 16
+    test dx, dx
+    jz   .zero
+.hi:
+    mov  cx, 16
 .lp:
-    shl  ax, 1
-    rcl  dx, 1
+    shl  dx, 1
     jc   .hit
     inc  bx
     loop .lp
 .hit:
     mov  ax, bx
+    xor  dx, dx
+    ret
+.zero:
+    mov  ax, 32
     xor  dx, dx
     ret
 
@@ -1260,6 +1296,813 @@ pub fn emit_import(name: &str) -> Option<&'static str> {
     mov  ah, 0x3E
     int  0x21
     pop  bp
+    ret
+"#
+        }
+        // fn file_read_far(handle: i32, seg: i32, off: i32, len: i32) -> i32
+        // [bp+16]=handle, [bp+12]=seg, [bp+8]=off, [bp+4]=len; bytes read, or -(DOS error)
+        "file_read_far" => {
+            r#"__imp_file_read_far:
+    push bp
+    mov  bp, sp
+    push ds
+    mov  bx, [bp+16]
+    mov  ds, [bp+12]
+    mov  dx, [bp+8]
+    mov  cx, [bp+4]
+    mov  ah, 0x3F
+    int  0x21
+    pop  ds
+    jc   .err
+    xor  dx, dx
+    pop  bp
+    cld
+    ret
+.err:
+    neg  ax
+    mov  dx, 0xFFFF
+    pop  bp
+    cld
+    ret
+"#
+        }
+        // fn dos_alloc(paragraphs: i32) -> i32  [bp+4]=paragraphs; segment, or -(DOS error)
+        "dos_alloc" => {
+            r#"__imp_dos_alloc:
+    push bp
+    mov  bp, sp
+    mov  bx, [bp+4]
+    mov  ah, 0x48
+    int  0x21
+    jc   .err
+    xor  dx, dx
+    pop  bp
+    cld
+    ret
+.err:
+    neg  ax
+    mov  dx, 0xFFFF
+    pop  bp
+    cld
+    ret
+"#
+        }
+        // fn dos_free(seg: i32)  [bp+4]=segment
+        "dos_free" => {
+            r#"__imp_dos_free:
+    push bp
+    mov  bp, sp
+    push es
+    mov  es, [bp+4]
+    mov  ah, 0x49
+    int  0x21
+    pop  es
+    pop  bp
+    cld
+    ret
+"#
+        }
+        // fn linear_seg() -> i32  segment address of the 64 KB linear memory block
+        "linear_seg" => {
+            r#"__imp_linear_seg:
+    mov  ax, [cs:__mem_seg]
+    xor  dx, dx
+    ret
+"#
+        }
+        // fn dot_i8_far(seg: i32, off: i32, x_ptr: *const i8, len: i32) -> i32
+        // [bp+16]=seg, [bp+12]=off, [bp+8]=x_ptr, [bp+4]=len
+        // Signed i8 x i8 dot product: sum_{i=0..len} (seg:off)[i] * x_ptr[i].
+        "dot_i8_far" => {
+            r#"__imp_dot_i8_far:
+    push bp
+    mov  bp, sp
+    push si
+    push di
+    push ds
+    mov  cx, [bp+4]
+    mov  di, [bp+8]
+    mov  si, [bp+12]
+    mov  ds, [bp+16]
+    xor  bx, bx
+    xor  bp, bp
+    shr  cx, 1
+    jnc  .even
+    lodsb
+    mov  ah, [es:di]
+    imul ah
+    cwd
+    add  bx, ax
+    adc  bp, dx
+    inc  di
+.even:
+    jcxz .done
+.lp:
+    lodsb
+    mov  ah, [es:di]
+    imul ah
+    cwd
+    add  bx, ax
+    adc  bp, dx
+    lodsb
+    mov  ah, [es:di+1]
+    imul ah
+    cwd
+    add  bx, ax
+    adc  bp, dx
+    add  di, 2
+    loop .lp
+.done:
+    mov  ax, bx
+    mov  dx, bp
+    pop  ds
+    pop  di
+    pop  si
+    pop  bp
+    ret
+"#
+        }
+        // fn fix16_mul(a: i32, b: i32) -> i32
+        // [bp+8]=a (lo,hi), [bp+4]=b (lo,hi) -> DX:AX = ((a as i64 * b as i64) >> 16) as i32
+        "fix16_mul" => {
+            r#"__imp_fix16_mul:
+    push bp
+    mov  bp, sp
+    push si
+    push di
+    mov  ax, [bp+8]
+    mov  dx, [bp+10]
+    mov  bx, [bp+4]
+    mov  cx, [bp+6]
+    xor  bp, bp
+    test dx, dx
+    jns  .a_pos
+    inc  bp
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.a_pos:
+    test cx, cx
+    jns  .b_pos
+    xor  bp, 1
+    neg  bx
+    adc  cx, 0
+    neg  cx
+.b_pos:
+    test dx, dx
+    jnz  .a_has_hi
+    test cx, cx
+    jnz  .swap_ab
+    mul  bx
+    mov  bx, ax
+    mov  ax, dx
+    xor  dx, dx
+    jmp  short .apply_sign
+.swap_ab:
+    xchg ax, bx
+    xchg dx, cx
+.a_has_hi:
+    test cx, cx
+    jnz  .both_hi
+    mov  si, dx
+    mul  bx
+    mov  cx, ax
+    mov  di, dx
+    mov  ax, si
+    mul  bx
+    add  ax, di
+    adc  dx, 0
+    mov  bx, cx
+    jmp  short .apply_sign
+.both_hi:
+    mov  si, ax
+    mov  di, dx
+    mul  bx
+    push ax
+    mov  ax, dx
+    xor  dx, dx
+    push ax
+    push dx
+    mov  ax, di
+    mul  bx
+    pop  bx
+    add  dx, bx
+    pop  bx
+    add  ax, bx
+    adc  dx, 0
+    push ax
+    push dx
+    mov  ax, di
+    mul  cx
+    pop  dx
+    add  dx, ax
+    pop  ax
+    push ax
+    push dx
+    mov  ax, si
+    mul  cx
+    pop  bx
+    add  dx, bx
+    pop  bx
+    add  ax, bx
+    adc  dx, 0
+    pop  bx
+.apply_sign:
+    test bp, 1
+    jz   .done
+    test bx, bx
+    jz   .exact_neg
+    add  ax, 1
+    adc  dx, 0
+.exact_neg:
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.done:
+    pop  di
+    pop  si
+    pop  bp
+    ret
+"#
+        }
+        // fn i8_saxpy_far(seg: i32, off: i32, scale: i32, acc_ptr: *mut i32, len: i32)
+        // [bp+20]=seg, [bp+16]=off, [bp+12]=scale(lo,hi), [bp+8]=acc_ptr, [bp+4]=len
+        // For i in 0..len: acc[i] += scale * ((seg:off)[i] as i8).
+        "i8_saxpy_far" => {
+            r#"__imp_i8_saxpy_far:
+    push bp
+    mov  bp, sp
+    push si
+    push di
+    push ds
+    mov  cx, [bp+4]
+    jcxz .done
+    mov  di, [bp+8]
+    mov  si, [bp+16]
+    mov  ds, [bp+20]
+.lp:
+    lodsb
+    test al, al
+    jz   .skip
+    push cx
+    xor  cx, cx
+    test al, al
+    jns  .pos
+    neg  al
+    inc  cx
+.pos:
+    xor  ah, ah
+    mov  bx, ax
+    mov  ax, [bp+12]
+    mul  bx
+    push ax
+    mov  ax, [bp+14]
+    test ax, ax
+    jz   .no_hi
+    push dx
+    mul  bx
+    pop  dx
+    add  dx, ax
+.no_hi:
+    pop  ax
+    test cx, cx
+    jz   .add_acc
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.add_acc:
+    add  [es:di], ax
+    adc  [es:di+2], dx
+    pop  cx
+.skip:
+    add  di, 4
+    loop .lp
+.done:
+    pop  ds
+    pop  di
+    pop  si
+    pop  bp
+    ret
+"#
+        }
+        // fn q8_matmul_far(params_ptr: *const u16)
+        // [bp+4] = linear memory offset of 8-word Q8MatmulParams block:
+        //   +0: w_seg, +2: w_off (0..15), +4: m, +6: k (multiple of 32, <= 512),
+        //   +8: xq_ptr, +10: sx_mant_ptr, +12: sx_exp_ptr, +14: out_ptr
+        // Uses a lazily-allocated 2 KB quarter-squares LUT segment (__qsq_seg):
+        //   0x0000..0x03FF: qsq[u+256] = floor(u^2 / 4) for u in -256..+255
+        //   0x0400..0x07FF: pre-doubled x2[i] = 2 * xq[i] for i in 0..k
+        //   0x0800..0x0805: scratch (dot_lo, dot_hi, loop_cnt)
+        "q8_matmul_far" => {
+            r#"__imp_q8_matmul_far:
+    push bp
+    mov  bp, sp
+    sub  sp, 30
+    push si
+    push di
+    push ds
+    cld
+    mov  ax, [cs:__qsq_seg]
+    test ax, ax
+    jnz  .qsq_ready
+    push es
+    mov  bx, 129                ; 129 paragraphs = 2064 bytes (1024 LUT + 1024 x2 + 16 scratch)
+    mov  ah, 0x48
+    int  0x21
+    jnc  .qsq_alloc_ok
+    jmp  near __oom
+.qsq_alloc_ok:
+    mov  [cs:__qsq_seg], ax
+    mov  es, ax
+    mov  word [es:0x0000], 16384
+    xor  cx, cx
+.qsq_init:
+    mov  ax, cx
+    mul  ax
+    shr  ax, 1
+    shr  ax, 1
+    mov  bx, cx
+    shl  bx, 1
+    mov  [es:0x0200+bx], ax
+    neg  bx
+    mov  [es:0x0200+bx], ax
+    inc  cx
+    cmp  cx, 256
+    jb   .qsq_init
+    pop  es
+.qsq_ready:
+    mov  bx, [bp+4]
+    mov  ax, [es:bx+0]
+    mov  [bp-2], ax             ; w_seg
+    mov  ax, [es:bx+2]
+    mov  [bp-4], ax             ; w_off
+    mov  ax, [es:bx+4]
+    mov  [bp-6], ax             ; m_rem
+    test ax, ax
+    jnz  .have_rows
+    jmp  near .done
+.have_rows:
+    mov  ax, [es:bx+6]
+    mov  [bp-8], ax             ; k
+    mov  dx, ax
+    mov  cl, 4
+    shr  dx, cl
+    add  dx, ax
+    mov  [bp-10], dx            ; row_stride = k + (k >> 4)
+    shr  ax, cl
+    shr  ax, 1
+    mov  [bp-20], ax            ; nb = k >> 5
+    mov  ax, [es:bx+8]
+    mov  [bp-12], ax            ; xq_ptr
+    mov  ax, [es:bx+10]
+    mov  [bp-14], ax            ; sx_mant_ptr
+    mov  ax, [es:bx+12]
+    mov  [bp-16], ax            ; sx_exp_ptr
+    mov  ax, [es:bx+14]
+    mov  [bp-18], ax            ; out_ptr
+    ; Precompute x2[i] = 0x0200 + 2 * xq[i] into __qsq_seg:0x0400 once for all m rows.
+    push es
+    mov  ds, [cs:__mem_seg]
+    mov  si, [bp-12]
+    mov  es, [cs:__qsq_seg]
+    mov  di, 0x0400
+    mov  cx, [bp-8]
+.pre_x:
+    lodsb
+    cbw
+    shl  ax, 1
+    add  ah, 2
+    stosw
+    loop .pre_x
+    pop  es
+.row_lp:
+    xor  ax, ax
+    mov  [bp-22], ax            ; acc_lo = 0
+    mov  [bp-24], ax            ; acc_hi = 0
+    mov  [bp-26], ax            ; b = 0
+.blk_lp:
+    mov  bx, [bp-26]
+    shl  bx, 1
+    mov  si, [bp-14]
+    mov  ax, [es:si+bx]         ; sx = sx_mant[b]
+    test ax, ax
+    jnz  .sx_nz
+    jmp  near .next_blk
+.sx_nz:
+    mov  ds, [bp-2]
+    mov  si, [bp-4]
+    add  si, [bp-8]
+    mov  dx, [ds:si+bx]         ; sw = row[k + b*2]
+    test dx, dx
+    jnz  .sw_nz
+    jmp  near .next_blk
+.sw_nz:
+    mul  dx                     ; DX = (sw * sx) >> 16
+    test dx, dx
+    jnz  .pair_nz
+    jmp  near .next_blk
+.pair_nz:
+    mov  [bp-28], dx            ; pair
+    mov  bx, [bp-26]
+    mov  si, [bp-16]
+    mov  al, [es:si+bx]         ; sx_exp[b]
+    xor  ah, ah
+    sub  ax, 12
+    mov  [bp-30], ax            ; shift_r = sx_exp[b] - 12
+    mov  ax, bx
+    mov  cl, 5
+    shl  ax, cl                 ; off = b * 32
+    mov  si, [bp-4]
+    add  si, ax                 ; SI = w_off + b*32
+    shl  ax, 1                  ; b * 64
+    add  ax, 0x0400
+    mov  di, ax                 ; DI = 0x0400 + b*64
+    push es
+    push bp
+    mov  es, [bp-2]             ; ES:SI = row_w + b*32
+    mov  ds, [cs:__qsq_seg]     ; DS = __qsq_seg (qsq LUT, x2, scratch)
+    xor  dx, dx                 ; DX = dot_lo = 0
+    mov  [0x0800], dx           ; [0x0800] = dot_hi = 0
+.dot4:
+    xor  bp, bp                 ; sum_pos = 0
+    xor  cx, cx                 ; sum_neg = 0
+    es lodsb
+    cbw
+    shl  ax, 1
+    mov  bx, [di]
+    add  bx, ax
+    add  bp, [bx]
+    shl  ax, 1
+    sub  bx, ax
+    add  cx, [bx]
+    es lodsb
+    cbw
+    shl  ax, 1
+    mov  bx, [di+2]
+    add  bx, ax
+    add  bp, [bx]
+    shl  ax, 1
+    sub  bx, ax
+    add  cx, [bx]
+    es lodsb
+    cbw
+    shl  ax, 1
+    mov  bx, [di+4]
+    add  bx, ax
+    add  bp, [bx]
+    shl  ax, 1
+    sub  bx, ax
+    add  cx, [bx]
+    es lodsb
+    cbw
+    shl  ax, 1
+    mov  bx, [di+6]
+    add  bx, ax
+    add  bp, [bx]
+    shl  ax, 1
+    sub  bx, ax
+    add  cx, [bx]
+    add  di, 8
+    sub  bp, cx
+    sbb  ax, ax
+    add  dx, bp
+    adc  [0x0800], ax
+    test di, 0x003F
+    jnz  .dot4
+    mov  ax, dx
+    mov  dx, [0x0800]
+    pop  bp
+    pop  es
+    mov  cx, ax
+    or   cx, dx
+    jz   .next_blk
+    ; Scale signed dot (DX:AX) by unsigned pair ([bp-28]), shift right by [bp-30].
+    xor  si, si
+    test dx, dx
+    jns  .dpos
+    inc  si
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.dpos:
+    mov  bx, dx                 ; dot_hi (0..7)
+    mul  word [bp-28]           ; DX:AX = dot_lo * pair
+    xor  cx, cx
+    test bx, bx
+    jz   .scaled_ok
+    push ax
+    mov  di, dx
+    mov  ax, bx
+    mul  word [bp-28]           ; DX:AX = dot_hi * pair
+    add  ax, di
+    adc  dx, 0
+    mov  cx, dx
+    mov  dx, ax
+    pop  ax
+.scaled_ok:
+    ; Unsigned 48-bit product in CX:DX:AX; shift by signed r = [bp-30].
+    mov  bx, [bp-30]
+    cmp  bx, 16
+    jl   .sh_lt16
+    sub  bx, 16
+    cmp  bx, 31
+    jae  .next_blk
+    mov  ax, dx
+    mov  dx, cx
+    test bx, bx
+    jz   .sh_done
+    cmp  bx, 16
+    jae  .sr32
+    mov  cx, bx
+    shr  ax, cl
+    mov  bx, dx
+    shr  dx, cl
+    neg  cl
+    add  cl, 16
+    shl  bx, cl
+    or   ax, bx
+    jmp  short .sh_done
+.sr32:
+    mov  ax, dx
+    xor  dx, dx
+    mov  cx, bx
+    sub  cl, 16
+    shr  ax, cl
+    jmp  short .sh_done
+.sh_lt16:
+    test bx, bx
+    js   .sh_neg
+    jz   .sh_done
+    mov  di, cx
+    mov  cx, bx
+    shr  ax, cl
+    mov  bx, dx
+    shr  dx, cl
+    neg  cl
+    add  cl, 16
+    shl  bx, cl
+    or   ax, bx
+    shl  di, cl
+    or   dx, di
+    jmp  short .sh_done
+.sh_neg:
+    neg  bx
+    mov  cx, bx
+    call __rt_shl32
+.sh_done:
+    test si, si
+    jz   .add_row
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.add_row:
+    add  [bp-22], ax
+    adc  [bp-24], dx
+.next_blk:
+    inc  word [bp-26]
+    mov  ax, [bp-26]
+    cmp  ax, [bp-20]
+    jae  .row_done
+    jmp  near .blk_lp
+.row_done:
+    mov  di, [bp-18]
+    mov  ax, [bp-22]
+    mov  [es:di], ax
+    mov  ax, [bp-24]
+    mov  [es:di+2], ax
+    add  word [bp-18], 4
+    mov  ax, [bp-4]
+    add  ax, [bp-10]
+    mov  bx, ax
+    and  bx, 0x000F
+    mov  [bp-4], bx
+    mov  cl, 4
+    shr  ax, cl
+    add  [bp-2], ax
+    dec  word [bp-6]
+    jz   .done
+    jmp  near .row_lp
+.done:
+    pop  ds
+    pop  di
+    pop  si
+    mov  sp, bp
+    pop  bp
+    ret
+"#
+        }
+        // fn read_bytes_far(seg: i32, off: i32, dst_ptr: *mut u8, len: i32)
+        // [bp+16]=seg, [bp+12]=off, [bp+8]=dst_ptr, [bp+4]=len
+        "read_bytes_far" => {
+            r#"__imp_read_bytes_far:
+    push bp
+    mov  bp, sp
+    push si
+    push di
+    push ds
+    mov  di, [bp+8]
+    mov  cx, [bp+4]
+    mov  si, [bp+12]
+    mov  ds, [bp+16]
+    shr  cx, 1
+    rep  movsw
+    jnc  .done
+    movsb
+.done:
+    pop  ds
+    pop  di
+    pop  si
+    pop  bp
+    ret
+"#
+        }
+        // fn q8_quantize(src: *const i32, dst: *mut i8, len: i32) -> i32
+        // [bp+12]=src, [bp+8]=dst, [bp+4]=len -> DX=exp (u8), AX=mant (u16)
+        "q8_quantize" => {
+            r#"__imp_q8_quantize:
+    push bp
+    mov  bp, sp
+    sub  sp, 10                 ; [bp-2]=amax_lo, [bp-4]=amax_hi, [bp-6]=shift, [bp-8]=inv, [bp-10]=lz/exp
+    push si
+    push di
+    push ds
+    cld
+    mov  cx, [bp+4]
+    test cx, cx
+    jz   .all_zero
+    mov  si, [bp+12]
+    mov  ds, [cs:__mem_seg]
+    xor  bx, bx                 ; amax_lo
+    xor  di, di                 ; amax_hi
+.max_lp:
+    lodsw
+    mov  dx, [si]
+    add  si, 2
+    test dx, dx
+    jns  .abs_ok
+    neg  ax
+    adc  dx, 0
+    neg  dx
+.abs_ok:
+    cmp  dx, di
+    jb   .max_next
+    ja   .new_max
+    cmp  ax, bx
+    jbe  .max_next
+.new_max:
+    mov  bx, ax
+    mov  di, dx
+.max_next:
+    loop .max_lp
+    mov  ax, bx
+    or   ax, di
+    jnz  .nonzero
+.all_zero:
+    mov  di, [bp+8]
+    mov  cx, [bp+4]
+    xor  al, al
+    rep  stosb
+    xor  ax, ax
+    mov  dx, 20
+    jmp  near .ret_ok
+.nonzero:
+    mov  [bp-2], bx
+    mov  [bp-4], di
+    mov  ax, bx
+    mov  dx, di
+    call __rt_clz32
+    mov  [bp-10], ax            ; lz (0..31)
+    mov  cx, 21
+    sub  cx, ax                 ; shift = 21 - lz (-10..+21)
+    mov  [bp-6], cx
+    mov  ax, [bp-2]
+    mov  dx, [bp-4]
+    test cx, cx
+    js   .sh_left_max
+    jz   .amax_ready
+    call __rt_shru32
+    jmp  short .amax_ready
+.sh_left_max:
+    neg  cx
+    shl  ax, cl
+.amax_ready:
+    ; AX = amax_s in [1024, 2047]; inv = ((127 << 16) + (amax_s >> 1)) / amax_s in [4066, 8128]
+    mov  bx, ax
+    shr  ax, 1
+    mov  dx, 127
+    div  bx
+    mov  bx, ax                 ; BX = inv
+    mov  si, [bp+12]
+    mov  di, [bp+8]
+    mov  cx, [bp-6]
+    test cx, cx
+    jle  .q_lsh_init
+    cmp  cx, 16
+    jae  .q_rsh16_init
+    ; Common path: 1 <= shift <= 15
+    mov  [bp-6], cl
+    mov  al, 16
+    sub  al, cl
+    mov  [bp-5], al
+.rsh_lp:
+    lodsw
+    mov  dx, [si]
+    add  si, 2
+    mov  cl, [bp-6]
+    shr  ax, cl
+    mov  cl, [bp-5]
+    shl  dx, cl
+    or   ax, dx
+    imul bx
+    test dx, dx
+    js   .rsh_neg
+    add  ax, 0x8000
+    adc  dx, 0
+    cmp  dx, 127
+    jle  .rsh_st
+    mov  dl, 127
+    jmp  short .rsh_st
+.rsh_neg:
+    add  ax, 0x7FFF
+    adc  dx, 0
+    cmp  dx, -127
+    jge  .rsh_st
+    mov  dl, -127
+.rsh_st:
+    mov  al, dl
+    stosb
+    dec  word [bp+4]
+    jnz  .rsh_lp
+    jmp  short .calc_scale
+.q_lsh_init:
+    neg  cx
+.lsh_lp:
+    lodsw
+    add  si, 2
+    shl  ax, cl
+    call .q_round_store
+    dec  word [bp+4]
+    jnz  .lsh_lp
+    jmp  short .calc_scale
+.q_rsh16_init:
+    sub  cx, 16
+.rsh16_lp:
+    add  si, 2
+    lodsw
+    sar  ax, cl
+    call .q_round_store
+    dec  word [bp+4]
+    jnz  .rsh16_lp
+.calc_scale:
+    mov  cx, [bp-10]            ; lz
+    cmp  cx, 16
+    jbe  .lsh_ok
+    mov  cx, 16
+.lsh_ok:
+    mov  ax, cx
+    add  ax, 16
+    mov  [bp-10], ax            ; exp = 16 + lsh
+    mov  ax, [bp-2]
+    mov  dx, [bp-4]
+    call __rt_shl32
+    mov  bx, 127
+    xor  cx, cx
+    call __rt_udivrem32
+.norm_v:
+    test dx, dx
+    jz   .v_done
+    shr  dx, 1
+    rcr  ax, 1
+    dec  word [bp-10]
+    jmp  short .norm_v
+.v_done:
+    mov  dx, [bp-10]
+.ret_ok:
+    pop  ds
+    pop  di
+    pop  si
+    mov  sp, bp
+    pop  bp
+    ret
+.q_round_store:
+    imul bx
+    test dx, dx
+    js   .qr_neg
+    add  ax, 0x8000
+    adc  dx, 0
+    cmp  dx, 127
+    jle  .qr_st
+    mov  dl, 127
+    jmp  short .qr_st
+.qr_neg:
+    add  ax, 0x7FFF
+    adc  dx, 0
+    cmp  dx, -127
+    jge  .qr_st
+    mov  dl, -127
+.qr_st:
+    mov  al, dl
+    stosb
     ret
 "#
         }

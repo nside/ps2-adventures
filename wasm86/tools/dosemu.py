@@ -129,6 +129,8 @@ def hook_intr(uc, intno, _):
                 w(UC_X86_REG_AX, next_free)
                 next_free += bx
                 set_cf(False)
+        elif ah == 0x49:
+            set_cf(False)
         elif ah == 0x02:
             out.append(r(UC_X86_REG_DL))
         elif ah == 0x09:

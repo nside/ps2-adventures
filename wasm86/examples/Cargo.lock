@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpt"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
 name = "hello"
 version = "0.1.0"
 dependencies = [

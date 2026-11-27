@@ -32,6 +32,7 @@ impl fmt::Display for Error {
             4 => "too many open files",
             5 => "access denied",
             6 => "invalid handle",
+            8 => "insufficient memory",
             0x0F => "invalid drive",
             _ => return write!(f, "DOS error {}", self.0),
         };
@@ -86,11 +87,75 @@ impl File {
         }
         Ok(total)
     }
+
+    /// Reads up to `len` bytes directly into far memory at `seg:off`.
+    ///
+    /// # Safety
+    ///
+    /// `seg:off..off + len` must lie within a writable far allocation (such as
+    /// a [`FarBlock`]) and must not wrap past 64 KB.
+    pub unsafe fn read_far(&mut self, seg: u16, off: u16, len: u16) -> Result<usize, Error> {
+        // SAFETY: upheld by the caller.
+        check(unsafe { raw::file_read_far(self.handle as i32, seg as i32, off as i32, len as i32) })
+            .map(usize::from)
+    }
 }
 
 impl Drop for File {
     fn drop(&mut self) {
         // SAFETY: the handle came from a successful open and is closed once.
         unsafe { raw::file_close(self.handle as i32) }
+    }
+}
+
+/// A conventional memory block allocated from DOS (`INT 21h AH=48h`); freed on drop.
+///
+/// Lets a program store data larger than the 64 KB linear memory segment across
+/// conventional RAM (up to the machine's 640 KB limit).
+#[derive(Debug)]
+pub struct FarBlock {
+    seg: u16,
+    paragraphs: u16,
+}
+
+impl FarBlock {
+    /// Allocates at least `bytes` of conventional memory (rounded up to 16-byte paragraphs).
+    pub fn alloc_bytes(bytes: u32) -> Result<FarBlock, Error> {
+        let paragraphs = bytes.div_ceil(16).max(1);
+        if paragraphs > u16::MAX as u32 {
+            return Err(Error(8));
+        }
+        Self::alloc_paragraphs(paragraphs as u16)
+    }
+
+    /// Allocates `paragraphs` (16-byte units) of conventional memory.
+    pub fn alloc_paragraphs(paragraphs: u16) -> Result<FarBlock, Error> {
+        // SAFETY: asks DOS for an independent memory block.
+        let seg = check(unsafe { raw::dos_alloc(paragraphs as i32) })?;
+        Ok(FarBlock { seg, paragraphs })
+    }
+
+    /// The starting 16-bit segment of this block.
+    pub fn seg(&self) -> u16 {
+        self.seg
+    }
+
+    /// Capacity of this block in bytes (`paragraphs * 16`).
+    pub fn len_bytes(&self) -> u32 {
+        (self.paragraphs as u32) * 16
+    }
+
+    /// Normalizes a 32-bit byte offset within this block into `(seg, off)` with `off < 16`.
+    ///
+    /// Keeping `off < 16` guarantees accesses up to 65,520 bytes never wrap a 64 KB segment.
+    pub fn addr(&self, byte_off: u32) -> (u16, u16) {
+        (self.seg.wrapping_add((byte_off >> 4) as u16), (byte_off & 0xF) as u16)
+    }
+}
+
+impl Drop for FarBlock {
+    fn drop(&mut self) {
+        // SAFETY: `self.seg` came from `dos_alloc` and is freed once.
+        unsafe { raw::dos_free(self.seg as i32) }
     }
 }
