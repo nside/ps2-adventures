@@ -1,6 +1,8 @@
 [package]
 name = "wasm86-sdk"
-description = "#![no_std] runtime for Rust programs compiled to 8086 DOS .COM files by wasm86"
+description = "#![no_std] runtime for Rust programs compiled to Intel 8086 (DOS .COM/.EXE and ELKS Linux-8086) by wasm86"
+repository = "https://github.com/nside/ps2-adventures"
+homepage = "https://github.com/nside/ps2-adventures/tree/main/wasm86"
 readme = "README.md"
 documentation = "https://docs.rs/wasm86-sdk"
 categories = ["no-std", "embedded", "hardware-support"]

@@ -447,6 +447,65 @@ fn cli_format_selection_and_summary() {
     assert!(stderr.contains(".COM limit"), "{stderr}");
     let bytes = std::fs::read(&com).unwrap();
     assert_ne!(&bytes[0..2], b"MZ");
+
+    // ELKS Linux-8086 Minix a.out format via --format elks and .elks extension.
+    let elks_out = dir.join("tiny.elks");
+    let out = Command::new(bin).arg(&rs).arg("-o").arg(&elks_out).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ELKS Linux-8086 a.out"), "{stderr}");
+    verify_elks_header(&elks_out);
+}
+
+fn verify_elks_header(path: &Path) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.len() >= 32, "ELKS a.out file too short: {}", bytes.len());
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    assert_eq!(magic, 0x0430_0301, "expected MINIX_SPLITID_AHISTORICAL");
+    assert_eq!(bytes[4], 32, "expected 32-byte Minix a.out header");
+    let version = u16::from_le_bytes([bytes[6], bytes[7]]);
+    assert_eq!(version, 1);
+    let tseg = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let dseg = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let bseg = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    assert_eq!(32 + tseg + dseg, bytes.len(), "ELKS header size mismatch for {}", path.display());
+    assert!(tseg > 0 && tseg <= wasm86::MAX_EXE_CODE_SIZE, "tseg={tseg}");
+    assert!(dseg > 0 && bseg == 512, "dseg={dseg} bseg={bseg}");
+}
+
+#[test]
+fn elks_builds_example_and_rejects_dos_imports() {
+    let dir = out_dir("elks_example");
+    let mut opt = Options::default();
+    opt.format = OutputFormat::Elks;
+    let elks_path = dir.join("elks_hello");
+    let opt_size = build_example("elks_hello", &opt, &elks_path);
+    verify_elks_header(&elks_path);
+
+    let mut raw_opt = no_peephole();
+    raw_opt.format = OutputFormat::Elks;
+    let raw_size = build_example("elks_hello", &raw_opt, &dir.join("elks_hello_raw"));
+    assert!(opt_size > 1000 && opt_size < raw_size, "elks_hello: opt={opt_size}, raw={raw_size}");
+
+    // A DOS-only import (`dos_version`) must be rejected when targeting ELKS.
+    let tools = Toolchain::detect();
+    let rs = dir.join("dos_only.rs");
+    std::fs::write(
+        &rs,
+        r#"#![no_std]
+#![no_main]
+#[link(wasm_import_module = "wasm86")]
+extern "C" { fn dos_version() -> i32; }
+#[panic_handler]
+fn p(_: &core::panic::PanicInfo) -> ! { loop {} }
+#[no_mangle]
+pub extern "C" fn _start() { core::hint::black_box(unsafe { dos_version() }); }
+"#,
+    )
+    .unwrap();
+    let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools).unwrap();
+    let err = wasm86::translate(&wasm, &opt).unwrap_err();
+    assert!(matches!(&err, Error::Translate(m) if m.contains("dos_version")), "{err}");
 }
 
 /// Runs the selftest example under Unicorn and compares every hash with the

@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elks_hello"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
 name = "fire"
 version = "0.1.0"
 dependencies = [

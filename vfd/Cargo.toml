@@ -2,7 +2,10 @@
 name = "ps2-vfd"
 version = "0.1.0"
 edition = "2021"
-description = "Virtual Floppy Drive (A:) over COM1 daemon and CLI for the IBM PS/2 Model 25"
+description = "Virtual Floppy Drive (INT 13h A:) over RS-232 COM1 daemon and CLI for 8086/DOS PCs"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["8086", "dos", "floppy", "serial", "retrocomputing"]
+categories = ["command-line-utilities", "hardware-support"]
 
 [workspace]
 

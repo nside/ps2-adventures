@@ -1,11 +1,11 @@
 # wasm86
 
-Compile `#![no_std]` Rust to Intel 8086 DOS `.COM` executables.
+Compile `#![no_std]` Rust to pure Intel 8086 executables for **MS-DOS / PC-DOS** (`.COM` and multi-segment MZ `.EXE`) and **ELKS Linux-8086** (separate I&D Minix `a.out`).
 
 `rustc` builds your program for `wasm32v1-none`, `wasm86` translates the
-WebAssembly into 8086 assembly, and NASM assembles a flat `.COM` file that
-runs on any IBM PC compatible under DOS 2.0 or later: an original 4.77 MHz
-PC, a PS/2 Model 25, DOSBox, 86Box.
+WebAssembly into pure 8086 assembly, and NASM assembles a native binary that
+runs on any IBM PC compatible (original 4.77 MHz 8088, PS/2 Model 25, DOSBox,
+86Box, or ELKS Linux-8086) with zero external C cross-compiler.
 
 ```rust
 #![no_std]
@@ -21,9 +21,9 @@ fn main() {
 }
 ```
 
-The `wasm86-sdk` crate provides the entry point, `println!`, and wrappers for
-DOS, BIOS, keyboard, video (text and MCGA/VGA mode `13h`), PC speaker, I/O
-ports and far memory, plus `Fix16` fixed-point math in place of floating point.
+The `wasm86-sdk` crate provides the entry point, `println!`, and wrappers for:
+- **DOS / BIOS:** file I/O, keyboard, video (text and MCGA/VGA mode `13h`), PC speaker, I/O ports, far conventional memory, and `Fix16` / Q4_0 / Q8_0 math.
+- **ELKS Linux-8086 (`wasm86_sdk::elks`):** `INT 80h` POSIX files, `termios` raw TTY, `select()`, `gettimeofday()`, `argc`/`argv`/`getenv()`, `fmemalloc` far RAM segments, and BSD TCP sockets (`AF_INET`, `SOCK_STREAM`).
 
 ## Getting started
 
@@ -105,6 +105,13 @@ path (`wasm86 . -o APP.EXE`) or pass `--format exe`. The `.EXE` layout puts
 compiled code (up to 64 KB), initialized WASM data (up to 64 KB), and the 8 KB
 hardware stack in separate segments, so data-heavy programs easily exceed 64 KB.
 
+**Build an ELKS Linux-8086 executable**: pass `--format elks` (or use a `.elks`
+output extension, e.g. `wasm86 --format elks examples/elks_hello -o rhello`).
+This emits a standard 32-byte separate I&D Minix `a.out` binary (`CS` = up to
+64 KB pure code, `DS = SS` = data + 8 KB stack + syscall bounce buffer, `ES` =
+64 KB linear RAM allocated via `SYS_fmemalloc`) using ELKS's native `INT 80h`
+POSIX/socket ABI via `wasm86_sdk::elks`.
+
 **Investigate a suspected miscompile**: rebuild with `--no-peephole`. If the
 program then behaves, the optimizer is at fault; otherwise reduce the program
 and compare `-S` output. `tools/dosemu.py` runs a `.COM` or `.EXE` under
@@ -120,7 +127,7 @@ command line.
 | | |
 |---|---|
 | CPU | 8086/8088 instructions only; no FPU |
-| Program image | 65,024 bytes as `.COM`; up to 64 KB code + 64 KB initialized data + dedicated stack as DOS MZ `.EXE` |
+| Program image | 65,024 bytes as `.COM`; up to 64 KB code + 64 KB initialized data + dedicated stack as DOS MZ `.EXE` or ELKS Linux-8086 separate I&D `a.out` |
 | Linear memory | One 64 KB WebAssembly page: statics, heap, and a 16 KB Rust stack (configurable) |
 | RAM needed | The image size plus 72 KB of free conventional memory |
 | Floating point | Rejected at compile time; use `wasm86_sdk::fixed::Fix16` |
@@ -149,6 +156,7 @@ about 0.5 frames per second on an 8 MHz 8086.
 | `train86` | On-device 8086 neural language model trainer: pure `Fix16` forward/backprop/SGD with momentum, live MCGA Mode `13h` loss curve & text generation dashboard, plus `/T` text mode |
 | `raycast` | Wolf3D-style textured MCGA Mode `13h` `Fix16` DDA raycaster with 4 procedural wall textures, distance/side shading, mini-map, and PC speaker feedback |
 | `mandel` | Interactive progressive MCGA Mode `13h` Mandelbrot & Julia fractal explorer in `Fix16` with 4 color palettes, 70 Hz palette cycling, zoom/pan, and bookmarks |
+| `elks_hello` | Native ELKS Linux-8086 (`--format elks`) demo exercising `argc`/`argv`/`getenv`, POSIX file I/O, `fmemalloc` far RAM, `gettimeofday`, and BSD TCP sockets |
 | `selftest` | Hashes of integer operations, compared with a native run by the test suite |
 
 ```sh

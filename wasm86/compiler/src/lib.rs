@@ -1,14 +1,15 @@
-//! Compile `#![no_std]` Rust to Intel 8086 DOS `.COM` and MZ `.EXE` executables.
+//! Compile `#![no_std]` Rust to Intel 8086 DOS (`.COM`, MZ `.EXE`) and ELKS Linux-8086 (`a.out`) executables.
 //!
 //! The pipeline has three stages:
 //!
 //! 1. `rustc` builds the program for `wasm32v1-none` with a single 64 KB page
 //!    of linear memory ([`build_rs_file`], [`build_cargo_bin`]).
 //! 2. [`translate`] turns the WebAssembly module into 8086 NASM source.
-//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM` or DOS MZ `.EXE`
-//!    image, after [`shorten_branches`] has used a first assembly to shorten branches.
+//! 3. [`assemble`] runs `nasm -f bin` to produce a flat `.COM`, DOS MZ `.EXE`,
+//!    or ELKS Linux-8086 separate I&D Minix `a.out` image, after
+//!    [`shorten_branches`] has used a first assembly to shorten branches.
 //!
-//! The generated program runs on any 8086-compatible PC under DOS 2.0 or later.
+//! The generated program runs on any 8086-compatible PC under DOS 2.0+ or ELKS Linux-8086.
 //! It may import only the host functions in the [`IMPORT_MODULE`] module, which
 //! the `wasm86-sdk` crate wraps.
 //!
@@ -188,6 +189,8 @@ pub enum OutputFormat {
     Com,
     /// Multi-segment DOS MZ `.EXE` image with separate code, init-data, and stack segments.
     Exe,
+    /// ELKS Linux-8086 Minix `a.out` separate I&D executable (`CS` code, `DS=SS` data/stack, `ES` linear RAM).
+    Elks,
 }
 
 /// Code generation options.
@@ -304,15 +307,17 @@ pub fn assemble(asm_source: &str, out_path: &Path, tools: &Toolchain) -> Result<
     }
 
     let size = std::fs::metadata(out_path).map_err(|e| io_err(out_path, e))?.len() as usize;
-    let is_exe = std::fs::File::open(out_path)
+    let magic4 = std::fs::File::open(out_path)
         .ok()
         .and_then(|mut f| {
-            let mut magic = [0u8; 2];
-            (f.read(&mut magic).ok()? == 2).then_some(magic == *b"MZ")
+            let mut m = [0u8; 4];
+            (f.read(&mut m).ok()? == 4).then_some(m)
         })
-        .unwrap_or(false);
+        .unwrap_or([0; 4]);
+    let is_exe = magic4[0..2] == *b"MZ";
+    let is_elks = magic4 == [0x01, 0x03, 0x30, 0x04] || magic4 == [0x01, 0x03, 0x20, 0x04];
 
-    if is_exe {
+    if is_exe || is_elks {
         let listing = std::fs::read_to_string(&list_path).map_err(|e| io_err(&list_path, e))?;
         let code_size = exe_code_size_from_listing(&listing).unwrap_or_else(|| size.saturating_sub(32));
         if code_size > MAX_EXE_CODE_SIZE {

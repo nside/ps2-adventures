@@ -2,7 +2,10 @@
 name = "ps2-uplink"
 version = "0.1.0"
 edition = "2021"
-description = "IBM PS/2 Model 25 (8525-004) Serial Bootstrapper & ROM/HDD Backup Utility"
+description = "RS-232/LPT bootstrapper and BIOS ROM/HDD backup utility for 8086/DOS PCs (IBM PS/2 Model 25)"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["8086", "dos", "retrocomputing", "serial", "ibm-ps2"]
+categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
 serialport = "4.7"

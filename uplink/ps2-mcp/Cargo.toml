@@ -2,7 +2,10 @@
 name = "ps2-mcp"
 version = "0.1.0"
 edition = "2021"
-description = "MCP server that operates an IBM PS/2 Model 25 (or 86Box) through the MON25 serial monitor"
+description = "Model Context Protocol (MCP) server for operating 8086/DOS PCs or 86Box over RS-232 via the MON25 serial monitor"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["mcp", "8086", "dos", "retrocomputing", "serial"]
+categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
 ps2-link = { path = "../ps2-link" }

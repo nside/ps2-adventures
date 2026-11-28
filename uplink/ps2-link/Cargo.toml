@@ -2,7 +2,10 @@
 name = "ps2-link"
 version = "0.1.0"
 edition = "2021"
-description = "Host side of the MON25 serial monitor protocol for the IBM PS/2 Model 25"
+description = "Host protocol client, CP437/PNG screen decoder, and CLI (ps2-mon) for the MON25 8086 DOS serial monitor"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["8086", "dos", "retrocomputing", "serial", "monitor"]
+categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
 libc = "0.2"

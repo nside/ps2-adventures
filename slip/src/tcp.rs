@@ -515,6 +515,7 @@ struct BoundForward {
 pub struct TcpProxy {
     guest_ip: Ipv4Addr,
     gateway_ip: Ipv4Addr,
+    dns_target: SocketAddrV4,
     our_mss: u16,
     verbose: bool,
     forwards: Vec<BoundForward>,
@@ -527,6 +528,7 @@ impl TcpProxy {
     pub fn new(
         guest_ip: Ipv4Addr,
         gateway_ip: Ipv4Addr,
+        dns_target: SocketAddrV4,
         mtu: usize,
         forwards: &[PortForward],
         verbose: bool,
@@ -557,6 +559,7 @@ impl TcpProxy {
         Ok(Self {
             guest_ip,
             gateway_ip,
+            dns_target,
             our_mss,
             verbose,
             forwards: bound,
@@ -843,12 +846,15 @@ impl TcpProxy {
     ) where
         F: FnMut(Ipv4Addr, Ipv4Addr, u8, &[u8]),
     {
-        let host_ip = if key.remote_ip == self.gateway_ip {
-            Ipv4Addr::LOCALHOST
+        // ELKS ktcp resolves DNS over TCP port 53 (`in_resolv.c`): remap
+        // gateway_ip:53 to the configured upstream DNS target just like UDP.
+        let target = if key.remote_ip == self.gateway_ip && key.remote_port == 53 {
+            self.dns_target
+        } else if key.remote_ip == self.gateway_ip {
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, key.remote_port)
         } else {
-            key.remote_ip
+            SocketAddrV4::new(key.remote_ip, key.remote_port)
         };
-        let target = SocketAddrV4::new(host_ip, key.remote_port);
 
         let (stream, connected_now) = match connect_nonblocking(target) {
             Ok(pair) => pair,

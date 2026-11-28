@@ -26,7 +26,10 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::runtime::{emit_import, COM_PREAMBLE, EXE_PREAMBLE, RUNTIME_BODY};
+use crate::runtime::{
+    emit_import, COM_PREAMBLE, DOS_RUNTIME_HEAD, ELKS_DATA_PREAMBLE, ELKS_PREAMBLE, EXE_PREAMBLE,
+    RUNTIME_MATH,
+};
 use crate::wasm::*;
 use crate::OutputFormat;
 
@@ -229,18 +232,27 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
                 imp.module, imp.name, crate::IMPORT_MODULE
             ));
         }
-        if emit_import(&imp.name).is_none() {
+        if emit_import(&imp.name, format).is_none() {
             return Err(format!("unknown `{}` host function `{}`", crate::IMPORT_MODULE, imp.name));
         }
         used_imports.insert(imp.name.clone());
     }
 
     let mut asm = String::with_capacity(64 * 1024);
-    asm.push_str(match format {
-        OutputFormat::Com => COM_PREAMBLE,
-        OutputFormat::Exe => EXE_PREAMBLE,
-    });
-    asm.push_str(RUNTIME_BODY);
+    match format {
+        OutputFormat::Com => {
+            asm.push_str(COM_PREAMBLE);
+            asm.push_str(DOS_RUNTIME_HEAD);
+        }
+        OutputFormat::Exe => {
+            asm.push_str(EXE_PREAMBLE);
+            asm.push_str(DOS_RUNTIME_HEAD);
+        }
+        OutputFormat::Elks => {
+            asm.push_str(ELKS_PREAMBLE);
+        }
+    }
+    asm.push_str(RUNTIME_MATH);
     asm.push('\n');
 
     // Entry wrapper (`__entry_start`)
@@ -255,11 +267,11 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
 
     // Emit the referenced host functions
     for name in &used_imports {
-        asm.push_str(emit_import(name).unwrap());
+        asm.push_str(emit_import(name, format).unwrap());
         asm.push('\n');
     }
 
-    // Emit indirect call table (`__table_funcs` and `__table_types`)
+    // Build indirect call table (`__table_funcs` and `__table_types`)
     let mut table_len = m.table_min as usize;
     for seg in &m.elements {
         table_len = table_len.max(seg.offset as usize + seg.func_indices.len());
@@ -270,16 +282,17 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
             table_entries[seg.offset as usize + i] = Some(fidx);
         }
     }
-    writeln!(asm, "align 2").unwrap();
-    writeln!(asm, "__table_len equ {table_len}").unwrap();
-    writeln!(asm, "__table_funcs:").unwrap();
+    let mut tables_and_globals = String::new();
+    writeln!(tables_and_globals, "align 2").unwrap();
+    writeln!(tables_and_globals, "__table_len equ {table_len}").unwrap();
+    writeln!(tables_and_globals, "__table_funcs:").unwrap();
     for entry in &table_entries {
         match entry {
-            Some(fidx) => writeln!(asm, "    dw {}", func_symbol(m, *fidx)).unwrap(),
-            None => writeln!(asm, "    dw __trap").unwrap(),
+            Some(fidx) => writeln!(tables_and_globals, "    dw {}", func_symbol(m, *fidx)).unwrap(),
+            None => writeln!(tables_and_globals, "    dw __trap").unwrap(),
         }
     }
-    writeln!(asm, "__table_types:").unwrap();
+    writeln!(tables_and_globals, "__table_types:").unwrap();
     for entry in &table_entries {
         match entry {
             Some(fidx) => {
@@ -287,25 +300,26 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
                 // Canonical type id: first matching index in `m.types` so duplicate
                 // identical signatures compare equal per WebAssembly spec!
                 let canon = m.types.iter().position(|t| t == ty).unwrap_or(0);
-                writeln!(asm, "    dw {canon}").unwrap();
+                writeln!(tables_and_globals, "    dw {canon}").unwrap();
             }
-            None => writeln!(asm, "    dw 0xFFFF").unwrap(),
+            None => writeln!(tables_and_globals, "    dw 0xFFFF").unwrap(),
         }
     }
-    asm.push('\n');
+    tables_and_globals.push('\n');
 
-    // Emit globals in CS/DS
-    writeln!(asm, "align 2").unwrap();
+    // Globals (in CS/DS for DOS, or in `.data` DS segment for ELKS separate I&D)
+    writeln!(tables_and_globals, "align 2").unwrap();
     for (gi, g) in m.globals.iter().enumerate() {
         match g.init {
             ConstVal::I32(v) => {
                 let u = v as u32;
-                writeln!(asm, "__global_{gi}: dw 0x{:04X}, 0x{:04X}", u & 0xFFFF, u >> 16).unwrap();
+                writeln!(tables_and_globals, "__global_{gi}: dw 0x{:04X}, 0x{:04X}", u & 0xFFFF, u >> 16)
+                    .unwrap();
             }
             ConstVal::I64(v) => {
                 let u = v as u64;
                 writeln!(
-                    asm,
+                    tables_and_globals,
                     "__global_{gi}: dw 0x{:04X}, 0x{:04X}, 0x{:04X}, 0x{:04X}",
                     u & 0xFFFF,
                     (u >> 16) & 0xFFFF,
@@ -316,7 +330,11 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
             }
         }
     }
-    asm.push('\n');
+    tables_and_globals.push('\n');
+
+    if format != OutputFormat::Elks {
+        asm.push_str(&tables_and_globals);
+    }
 
     // Emit all defined WASM functions
     let mut lbl_counter: u32 = 1;
@@ -352,11 +370,20 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
             "total active data ({total_data_bytes} bytes) exceeds 64 KB .EXE init data segment"
         ));
     }
+    if format == OutputFormat::Elks && total_data_bytes > 48 * 1024 {
+        return Err(format!(
+            "total active data ({total_data_bytes} bytes) exceeds 48 KB ELKS init data budget"
+        ));
+    }
 
     // Emit active data segments initializer
     writeln!(asm, "__init_data:").unwrap();
     if total_data_bytes > 0 {
-        writeln!(asm, "    mov  es, [cs:__mem_seg]").unwrap();
+        if format == OutputFormat::Elks {
+            writeln!(asm, "    mov  es, [__mem_seg]").unwrap();
+        } else {
+            writeln!(asm, "    mov  es, [cs:__mem_seg]").unwrap();
+        }
         if format == OutputFormat::Exe {
             writeln!(asm, "    mov  ax, cs").unwrap();
             writeln!(asm, "    add  ax, __data_para").unwrap();
@@ -427,6 +454,30 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
             writeln!(asm, "__exe_size   equ 32 + __code_size + __data_size").unwrap();
             writeln!(asm, "__data_para  equ __code_size >> 4").unwrap();
             writeln!(asm, "__stack_para equ (__code_size + __data_size) >> 4").unwrap();
+            writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
+        }
+        OutputFormat::Elks => {
+            writeln!(asm, "align 2, db 0").unwrap();
+            writeln!(asm, "__code_end:\n").unwrap();
+            writeln!(asm, "section .data follows=.text align=1 vstart=0").unwrap();
+            asm.push_str(ELKS_DATA_PREAMBLE);
+            asm.push('\n');
+            asm.push_str(&tables_and_globals);
+            for (di, seg) in m.data.iter().enumerate() {
+                if seg.bytes.is_empty() {
+                    continue;
+                }
+                writeln!(asm, "__data_{di}:").unwrap();
+                for chunk in seg.bytes.chunks(16) {
+                    let hex: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
+                    writeln!(asm, "    db {}", hex.join(", ")).unwrap();
+                }
+            }
+            writeln!(asm, "align 2, db 0").unwrap();
+            writeln!(asm, "__data_end:").unwrap();
+            writeln!(asm, "__elks_buf   equ (__data_end - __data_base)").unwrap();
+            writeln!(asm, "__code_size  equ (__code_end - __image_start)").unwrap();
+            writeln!(asm, "__data_size  equ (__data_end - __data_base)").unwrap();
             writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
         }
     }

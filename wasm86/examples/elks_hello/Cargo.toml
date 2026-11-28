@@ -1,0 +1,11 @@
+[package]
+name = "elks_hello"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata.wasm86]
+stack-size = 4096
+
+[dependencies]
+wasm86-sdk.workspace = true

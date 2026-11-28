@@ -169,6 +169,10 @@ def patch_bootopts(
     lines = set_or_append_line(lines, r"^#?\s*LOCALIP=", f"LOCALIP={local_ip}")
     lines = set_or_append_line(lines, r"^#?\s*GATEWAY=", f"GATEWAY={gateway}")
     lines = set_or_append_line(lines, r"^#?\s*NETMASK=", f"NETMASK={netmask}")
+    if slip:
+        lines = set_or_append_line(lines, r"^#?\s*DNSIP=", f"DNSIP={gateway}")
+    else:
+        lines = set_or_append_line(lines, r"^#?\s*DNSIP=", None)
     lines = set_or_append_line(lines, r"^#?\s*dmesg=", "dmesg=1")
 
     # Keep `#net=...` commented out in /bootopts and start SLIP directly from
@@ -285,7 +289,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Enable kernel serial console on ttyS0 in /bootopts",
     )
+    p.add_argument(
+        "--web",
+        type=Path,
+        default=None,
+        help="Optional ELKS a.out binary for web86 to install as /bin/web",
+    )
+    p.add_argument(
+        "--install",
+        action="append",
+        default=[],
+        metavar="LOCAL:/DEST",
+        help="Copy extra host file LOCAL into image path /DEST (repeatable)",
+    )
     return p.parse_args(argv)
+
+
+def write_fat_file(mcopy_bin: str, image: Path, local_path: Path, fat_path: str) -> None:
+    if not local_path.is_file():
+        raise FileNotFoundError(f"Install file not found: {local_path}")
+    dest = fat_path if fat_path.startswith("/") else f"/{fat_path}"
+    subprocess.run(
+        [mcopy_bin, "-o", "-i", str(image), str(local_path), f"::{dest}"],
+        check=True,
+        capture_output=True,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -332,10 +360,25 @@ def main(argv: list[str] | None = None) -> int:
     write_fat_text(mcopy_bin, dst, "/etc/rc.sys", rc_sys_new)
     write_fat_text(mcopy_bin, dst, "/var/www/index.html", index_html_new)
 
+    installed: list[str] = []
+    if args.web is not None:
+        write_fat_file(mcopy_bin, dst, args.web.resolve(), "/bin/web")
+        installed.append(f"/bin/web ({args.web.resolve().stat().st_size} B)")
+    for spec in args.install:
+        if ":" not in spec:
+            print(f"Error: --install expects LOCAL:/DEST, got {spec!r}", file=sys.stderr)
+            return 1
+        local_str, dest_path = spec.rsplit(":", 1)
+        local_p = Path(local_str).resolve()
+        write_fat_file(mcopy_bin, dst, local_p, dest_path)
+        installed.append(f"{dest_path} ({local_p.stat().st_size} B)")
+
     print(f"Prepared ELKS image : {dst} ({dst.stat().st_size} bytes)")
     print(f"  /bootopts         : {len(bootopts_new.encode('latin-1'))}/{BOOTOPTS_MAX_BYTES} bytes")
     print(f"  Network           : IP={args.local_ip} GW={args.gateway} MASK={args.netmask} SLIP={'on' if args.slip else 'off'}")
     print(f"  Serial / Runlevel : ttyS0 @ {args.baud} bps, runlevel={args.runlevel}, serial-console={'on' if args.serial_console else 'off'}")
+    if installed:
+        print(f"  Installed bins    : {', '.join(installed)}")
     return 0
 
 

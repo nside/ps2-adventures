@@ -30,6 +30,7 @@
 pub mod bios;
 pub mod console;
 pub mod dos;
+pub mod elks;
 pub mod far;
 pub mod fixed;
 pub mod heap;

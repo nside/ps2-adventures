@@ -8,17 +8,17 @@ use wasm86::{BuildOptions, Options, OutputFormat, Toolchain};
 type BoxError = Box<dyn std::error::Error>;
 
 const USAGE: &str = "\
-Compile #![no_std] Rust to Intel 8086 DOS .COM or MZ .EXE executables.
+Compile #![no_std] Rust to Intel 8086 DOS .COM/.EXE or ELKS Linux-8086 a.out executables.
 
 Usage: wasm86 [OPTIONS] <INPUT>
 
 INPUT is a Cargo.toml, a crate directory, a single .rs file, or a .wasm module.
 
 Options:
-  -o, --out <FILE>        Write the DOS executable (.COM or .EXE) to FILE
+  -o, --out <FILE>        Write the executable (.COM, .EXE, or ELKS a.out) to FILE
   -S, --emit-asm <FILE>   Write the generated NASM source to FILE
-      --format <FMT>      Output format: com or exe (default: exe if --out ends
-                          with .exe, else com)
+      --format <FMT>      Output format: com, exe, or elks (default: exe if --out ends
+                          with .exe, elks if .elks, else com)
       --bin <NAME>        Binary to build when the package has several
       --stack-size <N>    Rust stack size in bytes (default 16384, or the package's
                           [package.metadata.wasm86] stack-size)
@@ -79,7 +79,8 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                 args.format = Some(match v.to_ascii_lowercase().as_str() {
                     "com" => OutputFormat::Com,
                     "exe" => OutputFormat::Exe,
-                    _ => return Err(format!("bad --format `{v}` (expected `com` or `exe`)")),
+                    "elks" => OutputFormat::Elks,
+                    _ => return Err(format!("bad --format `{v}` (expected `com`, `exe`, or `elks`)")),
                 });
             }
             "--bin" => args.bin = Some(value(&flag)?),
@@ -140,16 +141,10 @@ fn run(args: Args) -> Result<(), BoxError> {
     let wasm = load_wasm(input, &args, &tools)?;
 
     let format = args.format.unwrap_or_else(|| {
-        if args
-            .out
-            .as_deref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            OutputFormat::Exe
-        } else {
-            OutputFormat::Com
+        match args.out.as_deref().and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("exe") => OutputFormat::Exe,
+            Some(e) if e.eq_ignore_ascii_case("elks") => OutputFormat::Elks,
+            _ => OutputFormat::Com,
         }
     });
 
@@ -176,6 +171,13 @@ fn run(args: Args) -> Result<(), BoxError> {
                 ),
                 OutputFormat::Exe => {
                     eprintln!("wasm86: {} -> {} ({size} bytes, DOS MZ .EXE)", input.display(), out.display(),)
+                }
+                OutputFormat::Elks => {
+                    eprintln!(
+                        "wasm86: {} -> {} ({size} bytes, ELKS Linux-8086 a.out)",
+                        input.display(),
+                        out.display(),
+                    )
                 }
             }
         }

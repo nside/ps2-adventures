@@ -86,4 +86,41 @@ extern "C" {
     pub fn q8_quantize(src: *const i32, dst: *mut i8, len: i32) -> i32;
     /// Copies `len` bytes from far address `seg:off` into `dst_ptr` in linear memory.
     pub fn read_bytes_far(seg: i32, off: i32, dst_ptr: *mut u8, len: i32);
+    /// Copies `len` bytes from `src_ptr` in linear memory into far address `seg:off`.
+    pub fn write_bytes_far(seg: i32, off: i32, src_ptr: *const u8, len: i32);
+
+    // ---- ELKS Linux-8086 POSIX INT 80h imports (--format elks only) ----
+
+    /// ELKS `read(fd, ptr, len)` (single call, clamped to 512 bytes); returns count or `-errno`.
+    pub fn elks_read(fd: i32, ptr: *mut u8, len: i32) -> i32;
+    /// ELKS `write(fd, ptr, len)` (single call, clamped to 512 bytes); returns count or `-errno`.
+    pub fn elks_write(fd: i32, ptr: *const u8, len: i32) -> i32;
+    /// ELKS `open(path, flags, mode)`; returns fd or `-errno`.
+    pub fn elks_open(path: *const u8, flags: i32, mode: i32) -> i32;
+    /// ELKS `close(fd)`; returns 0 or `-errno`.
+    pub fn elks_close(fd: i32) -> i32;
+    /// ELKS `ioctl(fd, req, arg_ptr, arg_len)`; copies `arg_len` bytes in/out via bounce buffer.
+    pub fn elks_ioctl(fd: i32, req: i32, arg_ptr: *mut u8, arg_len: i32) -> i32;
+    /// ELKS `socket(family, sock_type, proto)`; returns fd or `-errno`.
+    pub fn elks_socket(family: i32, sock_type: i32, proto: i32) -> i32;
+    /// ELKS `bind(fd, addr_ptr, addr_len)`; returns 0 or `-errno`.
+    pub fn elks_bind(fd: i32, addr_ptr: *const u8, addr_len: i32) -> i32;
+    /// ELKS `connect(fd, addr_ptr, addr_len)`; returns 0 or `-errno`.
+    pub fn elks_connect(fd: i32, addr_ptr: *const u8, addr_len: i32) -> i32;
+    /// ELKS `setsockopt(fd, level, optname, val_ptr, val_len)`; returns 0 or `-errno`.
+    pub fn elks_setsockopt(fd: i32, level: i32, optname: i32, val_ptr: *const u8, val_len: i32) -> i32;
+    /// ELKS `select(nfds, rfds_ptr, wfds_ptr, tv_sec, tv_usec)` (`tv_sec < 0` for infinite wait).
+    pub fn elks_select(nfds: i32, rfds_ptr: *mut u32, wfds_ptr: *mut u32, tv_sec: i32, tv_usec: i32) -> i32;
+    /// ELKS `gettimeofday` writing `[tv_sec, tv_usec]` into `out_sec_usec`.
+    pub fn elks_gettime(out_sec_usec: *mut u32) -> i32;
+    /// Returns ELKS `argc` from the initial process stack.
+    pub fn elks_argc() -> i32;
+    /// Copies `argv[idx]` into `dst[..cap]`; returns byte length or `-1` if out of range.
+    pub fn elks_argv(idx: i32, dst: *mut u8, cap: i32) -> i32;
+    /// Looks up NUL-terminated environment variable `name` into `dst[..cap]`; returns length or `-1`.
+    pub fn elks_getenv(name: *const u8, dst: *mut u8, cap: i32) -> i32;
+    /// Allocates `paragraphs` (16-byte units) of ELKS far RAM via `sys_fmemalloc`; returns segment or `-errno`.
+    pub fn elks_fmemalloc(paras: i32) -> i32;
+    /// Frees an ELKS far RAM segment allocated by [`elks_fmemalloc`].
+    pub fn elks_fmemfree(seg: i32) -> i32;
 }

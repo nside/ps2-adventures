@@ -59,6 +59,7 @@ impl Bridge {
         let tcp = TcpProxy::new(
             config.guest_ip,
             config.gateway_ip,
+            config.dns_target,
             config.mtu,
             &config.forwards,
             config.verbose,

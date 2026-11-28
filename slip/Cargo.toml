@@ -2,7 +2,11 @@
 name = "ps2-slip"
 version = "0.1.0"
 edition = "2021"
-description = "Userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT and port-forwarding bridge for ELKS and vintage serial peers"
+description = "Zero-sudo userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT and port-forwarding bridge for ELKS, DOS, and vintage serial peers"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["slip", "rfc1055", "retrocomputing", "8086", "elks"]
+categories = ["network-programming", "command-line-utilities"]
 
 [workspace]
 

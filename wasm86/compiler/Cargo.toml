@@ -1,6 +1,8 @@
 [package]
 name = "wasm86"
-description = "Compile #![no_std] Rust to Intel 8086 DOS .COM executables via WebAssembly"
+description = "Compile #![no_std] Rust to Intel 8086 DOS .COM/.EXE and ELKS Linux-8086 a.out executables via WebAssembly"
+repository = "https://github.com/nside/ps2-adventures"
+homepage = "https://github.com/nside/ps2-adventures/tree/main/wasm86"
 readme = "../README.md"
 documentation = "https://docs.rs/wasm86"
 categories = ["compilers", "command-line-utilities", "embedded"]
