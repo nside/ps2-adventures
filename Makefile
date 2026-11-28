@@ -15,20 +15,23 @@ HDD_IMG    := $(VM_DIR)/ps2_20mb.img
 HDD_PART   := $(HDD_IMG)@@8704
 UPLINK_BIN := uplink/target/release/ps2-uplink
 MON25_COM  := $(BUILD_DIR)/mon25.com
+IMGBOOT_COM := $(BUILD_DIR)/imgboot.com
 MCP_BIN    := uplink/target/release/ps2-mcp
 MON_BIN    := uplink/target/release/ps2-mon
+SLIP_BIN   := slip/target/release/ps2-slip
 WASM86_BIN := wasm86/target/release/wasm86
 UPLINK_SRC := uplink/Cargo.toml uplink/src/main.rs \
               $(shell find uplink/ps2-link uplink/ps2-mcp -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
+SLIP_SRC   := slip/Cargo.toml $(shell find slip/src slip/tests -name '*.rs')
 WASM86_SRC := $(shell find wasm86/compiler wasm86/sdk wasm86/examples -name target -prune -o \( -name '*.rs' -o -name '*.toml' \) -print)
 RUST_DEMOS := hello sysinfo fire snake chip8 gpt train86 raycast mandel selftest
 RUST_COMS  := $(RUST_DEMOS:%=$(BUILD_DIR)/wasm86/%.com)
 # Python with the `unicorn` package, for the off-hardware DOS harness
 UNICORN_PY ?= python3
 
-.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 demos rust-demos rust-selftest mcp test e2e emu-start emu-stop emu-status
+.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 imgboot test-imgboot slip test-slip demos rust-demos rust-selftest mcp test e2e emu-start emu-stop emu-status
 
-all: $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) $(UPLINK_BIN) sync-hdd
+all: $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) $(IMGBOOT_COM) $(UPLINK_BIN) $(SLIP_BIN) sync-hdd
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -56,6 +59,24 @@ $(MON25_COM): src/mon25.asm | $(BUILD_DIR)
 	$(NASM) -f bin $< -o $@
 
 mon25: $(MON25_COM)
+
+# IMGBOOT: universal 8086 DOS HDD-backed floppy chainloader (see docs/imgboot.md)
+$(IMGBOOT_COM): src/imgboot.asm | $(BUILD_DIR)
+	$(NASM) -f bin $< -o $@
+
+imgboot: $(IMGBOOT_COM)
+
+test-imgboot: $(IMGBOOT_COM)
+	$(UNICORN_PY) scripts/test_imgboot.py
+
+# ps2-slip: zero-sudo userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT bridge (see docs/elks-linux.md)
+$(SLIP_BIN): $(SLIP_SRC)
+	$(CARGO) build --release --manifest-path slip/Cargo.toml
+
+slip: $(SLIP_BIN)
+
+test-slip:
+	$(CARGO) test --manifest-path slip/Cargo.toml
 
 # Demos (src/demos/NAME.asm -> build/NAME.com)
 $(BUILD_DIR)/%.com: src/demos/%.asm | $(BUILD_DIR)
@@ -88,6 +109,7 @@ mcp: $(MCP_BIN) $(MON25_COM)
 
 test:
 	NASM=$(NASM) $(CARGO) test --manifest-path uplink/Cargo.toml
+	$(CARGO) test --manifest-path slip/Cargo.toml
 
 # 86Box with COM1 on a pty and MON25 resident, for the MCP server
 emu-start: mcp
@@ -114,9 +136,10 @@ $(HDD_IMG): scripts/build_hdd.py $(HELLO_COM)
 hdd: $(HDD_IMG)
 
 # Copy compiled .COM binaries directly into C:\ASSIST2 on the 20MB PC-DOS 3.30 HDD
-sync-hdd: $(HDD_IMG) $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) demos
+sync-hdd: $(HDD_IMG) $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) $(IMGBOOT_COM) demos
 	$(MCOPY) -o -i "$(HDD_PART)" $(HELLO_COM) ::/ASSIST2/HELLO.COM
 	$(MCOPY) -o -i "$(HDD_PART)" $(BACKUP_COM) ::/ASSIST2/BACKUP25.COM
+	$(MCOPY) -o -i "$(HDD_PART)" $(IMGBOOT_COM) ::/ASSIST2/IMGBOOT.COM
 	$(MCOPY) -o -i "$(HDD_PART)" $(BUILD_DIR)/banner.com ::/ASSIST2/BANNER.COM
 	$(MCOPY) -o -i "$(HDD_PART)" $(BUILD_DIR)/plasma.com ::/ASSIST2/PLASMA.COM
 	$(MCOPY) -o -i "$(HDD_PART)" $(MON25_COM) ::/MON25.COM

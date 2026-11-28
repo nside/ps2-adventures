@@ -14,6 +14,7 @@ use ps2_slip::transport::{SerialPort, SerialTxQueue};
 use ps2_slip::udp::DNS_PORT;
 
 const DEFAULT_EMU_PTY: &str = "build/emu/com1";
+const DEFAULT_TX_GAP_US: u64 = 1500;
 const POLL_TICK_MS: libc::c_int = 5;
 
 const USAGE: &str = "\
@@ -23,7 +24,7 @@ usage:
   ps2-slip [--emulator | --port PATH] [--baud 38400]
            [--guest-ip 10.0.2.15] [--gateway-ip 10.0.2.2]
            [--forward HOST_PORT:GUEST_PORT]... [-L HOST_PORT:GUEST_PORT]...
-           [--dns 8.8.8.8] [--mtu 1024] [--tx-gap-us 0] [--verbose]
+           [--dns 8.8.8.8] [--mtu 1024] [--tx-gap-us 1500] [--verbose]
 
 options:
   --emulator                    connect to 86Box COM1 PTY (build/emu/com1)
@@ -36,7 +37,8 @@ options:
                                 (SPEC is HOST_PORT:GUEST_PORT or BIND_IP:HOST_PORT:GUEST_PORT)
   --dns A.B.C.D[:PORT]          upstream DNS server for gateway:53 proxy (default: 8.8.8.8)
   --mtu N                       SLIP MTU in bytes (default: 1024; TCP MSS clamped <= 512)
-  --tx-gap-us N                 inter-byte TX pacing in microseconds for 8250 UARTs (default: 0)
+  --tx-gap-us N                 inter-byte TX pacing in microseconds for non-FIFO 8250 UARTs
+                                (default: 1500; set 0 for 16550A FIFO UARTs)
   --verbose, -v                 log packets and TCP/UDP/ICMP events to stderr
   --help, -h                    show this help
 
@@ -144,7 +146,7 @@ fn parse_args(args: Vec<String>) -> CliOptions {
     let mut gateway_ip = Ipv4Addr::new(10, 0, 2, 2);
     let mut dns_target = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), DNS_PORT);
     let mut mtu: usize = 1024;
-    let mut tx_gap_us: u64 = 0;
+    let mut tx_gap_us: u64 = DEFAULT_TX_GAP_US;
     let mut forwards: Vec<PortForward> = Vec::new();
     let mut verbose = false;
 

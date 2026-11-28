@@ -4,9 +4,10 @@ prep_elks.py - Reproducible ELKS Linux-8086 floppy image customizer for IBM PS/2
 
 Copies an official ELKS FAT floppy image (e.g. fd1440-fat.img) without modifying the
 source image, and patches:
-  - /bootopts            (LOCALIP, GATEWAY, NETMASK, net=slip, dmesg=1, optional console)
+  - /bootopts            (LOCALIP, GATEWAY, NETMASK, dmesg=1, optional serial console)
   - /etc/net.cfg         (baud, device=/dev/ttyS0, link, netstart="telnetd httpd ftpd")
-  - /etc/inittab         (default runlevel, default 5 = tty1..tty3 local consoles, ttyS0 free)
+  - /etc/inittab         (default runlevel 5, tty1..tty3 enabled, tty4 disabled, ttyS0 free)
+  - /etc/rc.sys          (starts `net start slip` on boot when --slip is enabled)
   - /var/www/index.html  (retro IBM PS/2 Model 25 + ELKS welcome page)
 
 Requires mtools (mcopy, mtype) on PATH or in /opt/homebrew/bin.
@@ -98,6 +99,62 @@ def set_or_append_line(
     return out
 
 
+def zero_fat12_file_slack(image: Path, short_name_11: bytes) -> None:
+    """Zero unused slack bytes in the last cluster of a root-dir file on FAT12.
+
+    The ELKS FAT12 bootloader reads full 512-byte sectors of /bootopts without
+    truncating at the FAT directory entry's file size. Because `mcopy -o` does
+    not clear old tail bytes when overwriting with a shorter file, stale text
+    (e.g. `ne\\n` from `#DEBUG_PORT=none\\n`) can leak into ELKS boot options
+    and cause /bin/init to skip /etc/rc.sys.
+    """
+    data = bytearray(image.read_bytes())
+    bps = int.from_bytes(data[11:13], "little")
+    spc = data[13]
+    rsvd = int.from_bytes(data[14:16], "little")
+    nfats = data[16]
+    root_ent = int.from_bytes(data[17:19], "little")
+    spf = int.from_bytes(data[22:24], "little")
+    if bps != 512 or spc == 0 or spf == 0:
+        return
+
+    fat_off = rsvd * bps
+    root_off = (rsvd + nfats * spf) * bps
+    root_bytes = root_ent * 32
+    data_off = root_off + root_bytes
+    cluster_bytes = spc * bps
+
+    for off in range(root_off, root_off + root_bytes, 32):
+        ent = data[off : off + 32]
+        if ent[:11] != short_name_11:
+            continue
+        clus = int.from_bytes(ent[26:28], "little")
+        size = int.from_bytes(ent[28:32], "little")
+        clusters: list[int] = []
+        c = clus
+        while 2 <= c < 0xFF8 and len(clusters) < 64:
+            clusters.append(c)
+            fo = fat_off + (c * 3) // 2
+            val = int.from_bytes(data[fo : fo + 2], "little")
+            c = (val >> 4) if (c & 1) else (val & 0xFFF)
+        if not clusters:
+            return
+        total_alloc = len(clusters) * cluster_bytes
+        if size < total_alloc:
+            # Zero every byte from `size` up to the end of the allocated chain
+            for idx, cl in enumerate(clusters):
+                cl_start = idx * cluster_bytes
+                cl_end = cl_start + cluster_bytes
+                if cl_end <= size:
+                    continue
+                z_start = max(size, cl_start) - cl_start
+                disk_pos = data_off + (cl - 2) * cluster_bytes + z_start
+                z_len = cluster_bytes - z_start
+                data[disk_pos : disk_pos + z_len] = b"\x00" * z_len
+            image.write_bytes(data)
+        return
+
+
 def patch_bootopts(
     text: str,
     *,
@@ -114,10 +171,9 @@ def patch_bootopts(
     lines = set_or_append_line(lines, r"^#?\s*NETMASK=", f"NETMASK={netmask}")
     lines = set_or_append_line(lines, r"^#?\s*dmesg=", "dmesg=1")
 
-    if slip:
-        lines = set_or_append_line(lines, r"^#?\s*net=", "net=slip")
-    else:
-        lines = set_or_append_line(lines, r"^#?\s*net=", None)
+    # Keep `#net=...` commented out in /bootopts and start SLIP directly from
+    # /etc/rc.sys (when --slip is enabled) using /etc/net.cfg settings.
+    lines = set_or_append_line(lines, r"^#?\s*net=", None)
 
     if serial_console:
         lines = set_or_append_line(lines, r"^#?\s*console=", f"console=ttyS0,{baud}")
@@ -150,7 +206,28 @@ def patch_inittab(text: str, *, runlevel: int) -> str:
         r"^\s*id:\d+:initdefault:",
         f"id:{runlevel}:initdefault:",
     )
+    # Official ELKS fd1440-fat.img ships 3 virtual consoles (tty1..tty3); leaving
+    # tty4 enabled in runlevel 5/6 causes init to respawn getty in a tight loop.
+    lines = set_or_append_line(lines, r"^#?\s*t4:.*:/bin/getty\s+/dev/tty4", None)
     return "\n".join(lines) + "\n"
+
+
+def patch_rc_sys(text: str, *, slip: bool) -> str:
+    if not slip:
+        return text
+    if "net start slip" in text:
+        return text
+    target = 'if test "$net" != ""; then\n\tnet start $net\nfi'
+    replacement = (
+        'if test "$net" != ""; then\n'
+        '\tnet start $net\n'
+        'else\n'
+        '\tnet start slip\n'
+        'fi'
+    )
+    if target in text:
+        return text.replace(target, replacement, 1)
+    return text.rstrip("\n") + "\nnet start slip\n"
 
 
 def render_index_html(*, local_ip: str, baud: int, slip: bool) -> str:
@@ -232,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     bootopts_orig = read_fat_text(mtype_bin, dst, "/bootopts")
     net_cfg_orig = read_fat_text(mtype_bin, dst, "/etc/net.cfg")
     inittab_orig = read_fat_text(mtype_bin, dst, "/etc/inittab")
+    rc_sys_orig = read_fat_text(mtype_bin, dst, "/etc/rc.sys")
 
     bootopts_new = patch_bootopts(
         bootopts_orig,
@@ -244,11 +322,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     net_cfg_new = patch_net_cfg(net_cfg_orig, baud=args.baud, slip=args.slip)
     inittab_new = patch_inittab(inittab_orig, runlevel=args.runlevel)
+    rc_sys_new = patch_rc_sys(rc_sys_orig, slip=args.slip)
     index_html_new = render_index_html(local_ip=args.local_ip, baud=args.baud, slip=args.slip)
 
     write_fat_text(mcopy_bin, dst, "/bootopts", bootopts_new)
+    zero_fat12_file_slack(dst, b"BOOTOPTS   ")
     write_fat_text(mcopy_bin, dst, "/etc/net.cfg", net_cfg_new)
     write_fat_text(mcopy_bin, dst, "/etc/inittab", inittab_new)
+    write_fat_text(mcopy_bin, dst, "/etc/rc.sys", rc_sys_new)
     write_fat_text(mcopy_bin, dst, "/var/www/index.html", index_html_new)
 
     print(f"Prepared ELKS image : {dst} ({dst.stat().st_size} bytes)")
