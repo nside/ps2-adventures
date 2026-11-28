@@ -742,6 +742,7 @@ impl<W: RingWindow> GzipDecoder<W> {
         }
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn build_fixed_trees(&mut self) -> Result<(), GzipError> {
         for i in 0..=143 {
             self.code_lens[i] = 8;

@@ -448,9 +448,11 @@ impl TcpConn {
             self.persist_deadline = None;
             let chunk_len = can_send.min(self.eff_mss);
             let mut payload = Vec::with_capacity(chunk_len);
-            for idx in in_flight..(in_flight + chunk_len) {
-                payload.push(self.snd_buf[idx]);
-            }
+            payload.extend(
+                self.snd_buf
+                    .range(in_flight..(in_flight + chunk_len))
+                    .copied(),
+            );
             let flags = if in_flight + chunk_len == self.snd_buf.len() {
                 FLAG_PSH | FLAG_ACK
             } else {
@@ -486,9 +488,7 @@ impl TcpConn {
                 if !self.snd_buf.is_empty() {
                     let len = self.snd_buf.len().min(self.eff_mss).min(in_flight);
                     let mut payload = Vec::with_capacity(len);
-                    for idx in 0..len {
-                        payload.push(self.snd_buf[idx]);
-                    }
+                    payload.extend(self.snd_buf.range(..len).copied());
                     let flags = if len == self.snd_buf.len() {
                         FLAG_PSH | FLAG_ACK
                     } else {

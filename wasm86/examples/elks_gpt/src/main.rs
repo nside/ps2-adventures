@@ -39,12 +39,6 @@ fn puts(s: &str) {
 }
 
 #[inline(never)]
-fn put_byte(b: u8) {
-    let buf = [b];
-    put_bytes(&buf);
-}
-
-#[inline(never)]
 fn put_u32(mut n: u32) {
     let mut buf = [0u8; 10];
     let mut i = buf.len();
@@ -234,6 +228,7 @@ fn expand_prompt(src: &[u8], dst: &mut [u8]) -> usize {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn generate(
     cfg: &Config,
     mem: &FarMem,

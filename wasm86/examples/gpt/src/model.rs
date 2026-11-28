@@ -289,8 +289,8 @@ impl State {
             }
         }
         let half_hd = cfg.head_dim >> 1;
-        for i in 0..half_hd {
-            self.rope_freq[i] = mem.read_u32(cfg.off_rope_freq + (i as u32) * 4);
+        for (i, slot) in self.rope_freq[..half_hd].iter_mut().enumerate() {
+            *slot = mem.read_u32(cfg.off_rope_freq + (i as u32) * 4);
         }
         true
     }
@@ -409,16 +409,14 @@ fn quantize_slice(src: &[Fix16], dst: &mut [i8]) -> (u16, u8) {
     {
         let n = src.len();
         let mut amax = 0u32;
-        for i in 0..n {
-            let a = src[i].0.unsigned_abs();
+        for v in src {
+            let a = v.0.unsigned_abs();
             if a > amax {
                 amax = a;
             }
         }
         if amax == 0 {
-            for i in 0..n {
-                dst[i] = 0;
-            }
+            dst[..n].fill(0);
             return (0, 20);
         }
         let lz = amax.leading_zeros();

@@ -27,6 +27,7 @@ jobs:
           python3 -m pip install --user unicorn
       - name: Verify IMGBOOT v2 (8 Unicorn 8086 test suites)
         run: |
+          mkdir -p build
           nasm -f bin src/imgboot.asm -o build/imgboot.com
           python3 scripts/test_imgboot.py
       - name: Lint & test ps2-slip (SLIP + PPP)
@@ -52,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm openssl
-          python3 -m pip install --user unicorn
+          python3 -m pip install --user unicorn cryptography
       - name: Unit test tls86 (TLS 1.3 + Ed25519 + gzip) and web86-browser
         run: |
           cargo fmt --check --manifest-path web86/tls86/Cargo.toml

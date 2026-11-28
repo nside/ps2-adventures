@@ -362,8 +362,8 @@ fn init_tables(state: &mut BssState) {
     }
 
     state.tex_step_lut[0] = (16u32 << 16) - 1;
-    for h in 1..=MAX_LINE_H {
-        state.tex_step_lut[h] = ((16u32 << 16) - 1) / (h as u32);
+    for (i, slot) in state.tex_step_lut[1..=MAX_LINE_H].iter_mut().enumerate() {
+        *slot = ((16u32 << 16) - 1) / ((i + 1) as u32);
     }
 }
 
