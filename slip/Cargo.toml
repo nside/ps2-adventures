@@ -1,0 +1,10 @@
+[package]
+name = "ps2-slip"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT and port-forwarding bridge for ELKS and vintage serial peers"
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
