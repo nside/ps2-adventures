@@ -20,19 +20,30 @@ use std::collections::HashMap;
 
 const TRAP: &str = "__trap";
 
+fn is_trap_target(target: &str) -> bool {
+    target == TRAP || target.starts_with("__trap_s")
+}
+
 /// Start address of each source line, from a NASM listing of `asm`.
-fn line_addresses(asm_lines: usize, listing: &str) -> Vec<Option<u32>> {
+fn line_addresses(asm_lines: usize, listing: &str) -> (Vec<Option<u32>>, Vec<u32>) {
     let mut first = vec![None; asm_lines + 2];
     let mut section_break = vec![false; asm_lines + 2];
+    let mut line_sec = vec![0u32; asm_lines + 2];
+    let mut cur_sec = 0u32;
     for l in listing.lines() {
         let mut it = l.split_whitespace();
         let (Some(n), Some(second)) = (it.next(), it.next()) else { continue };
         let Ok(n) = n.parse::<usize>() else { continue };
         if second == "section" {
+            cur_sec += 1;
             if n < section_break.len() {
                 section_break[n] = true;
+                line_sec[n] = cur_sec;
             }
             continue;
+        }
+        if n < line_sec.len() {
+            line_sec[n] = cur_sec;
         }
         if second.len() != 8 {
             continue;
@@ -41,6 +52,15 @@ fn line_addresses(asm_lines: usize, listing: &str) -> Vec<Option<u32>> {
         if n < first.len() && first[n].is_none() {
             first[n] = Some(addr);
         }
+    }
+    // Propagate section id forward for blank/comment lines that NASM omits or doesn't emit code for.
+    let mut sec_fwd = 0u32;
+    let mut secs = vec![0u32; asm_lines];
+    for n in 1..=asm_lines {
+        if line_sec[n] != 0 {
+            sec_fwd = line_sec[n];
+        }
+        secs[n - 1] = sec_fwd;
     }
     // A line without code (a label) starts where the next code does, never
     // crossing into a different NASM section (which resets `vstart=0`).
@@ -56,7 +76,7 @@ fn line_addresses(asm_lines: usize, listing: &str) -> Vec<Option<u32>> {
             out[n - 1] = next;
         }
     }
-    out
+    (out, secs)
 }
 
 fn label_of(line: &str) -> Option<&str> {
@@ -107,11 +127,13 @@ fn short_reach(from_end: u32, to: u32) -> bool {
 /// the listing NASM produced for it.
 pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
-    let addr = line_addresses(lines.len(), listing);
+    let (addr, secs) = line_addresses(lines.len(), listing);
     let start = lines.iter().position(|l| l.starts_with(first_func)).unwrap_or(lines.len());
     let end = lines[start..]
         .iter()
-        .position(|l| l.starts_with("__init_data:") || l.starts_with("section "))
+        .position(|l| {
+            l.starts_with("__init_data:") || l.starts_with("section .data") || l.starts_with("section data")
+        })
         .map_or(lines.len(), |off| start + off);
 
     let mut label_line: HashMap<String, usize> = HashMap::new();
@@ -129,13 +151,13 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
         }
     }
 
-    // `jmp near __trap` lines kept so far: (address, label to jump to).
+    // `jmp near __trap*` lines kept so far: (address, label to jump to).
     let mut stubs: Vec<(u32, String)> = Vec::new();
     let mut new_labels: Vec<(usize, String)> = Vec::new();
     let mut i = start;
     while i < end {
-        if label_of(&lines[i]).is_some_and(|l| !l.starts_with('.')) {
-            // `.L` labels are local to the enclosing global label.
+        if lines[i].starts_with("section ") || label_of(&lines[i]).is_some_and(|l| !l.starts_with('.')) {
+            // `.L` labels are local to the enclosing global label (and never cross sections).
             stubs.clear();
         }
         let Some(at) = addr[i] else {
@@ -156,7 +178,7 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
         let pattern =
             inverse(&cc).zip(lines.get(j).and_then(|l| jump_of(l))).filter(|(_, (op, _))| *op == "jmp");
         let Some((inv, (_, far))) = pattern else {
-            if jump_of(&lines[i]).is_some_and(|(op, t)| op == "jmp" && t == TRAP) {
+            if jump_of(&lines[i]).is_some_and(|(op, t)| op == "jmp" && is_trap_target(t)) {
                 stubs.push((at, stub_label(&mut new_labels, &label_line, i)));
             }
             i += 1;
@@ -167,11 +189,12 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
             i += 1;
             continue;
         }
-        let target = if far == TRAP {
+        let target = if is_trap_target(&far) {
             stubs.iter().rev().find(|(s, _)| short_reach(at + 2, *s)).map(|(s, l)| (*s, l.clone()))
         } else {
             label_line
                 .get(&far)
+                .filter(|&&tl| secs[tl] == secs[i])
                 .and_then(|&t| addr[t])
                 .filter(|&t| short_reach(at + 2, t))
                 .map(|t| (t, far.clone()))
@@ -202,7 +225,7 @@ pub fn relax(asm: &str, listing: &str, first_func: &str) -> String {
                 lines[j].clear();
             }
             None => {
-                if far == TRAP {
+                if is_trap_target(&far) {
                     if let Some(a) = addr[j] {
                         stubs.push((a, stub_label(&mut new_labels, &label_line, j)));
                     }

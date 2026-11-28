@@ -31,6 +31,7 @@ fn read_u32_le(b: &[u8], off: usize) -> u32 {
 }
 
 /// Generates a 64-byte ChaCha20 keystream block (RFC 8439 Section 2.3).
+#[inline(never)]
 pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let mut state = [0u32; 16];
     state[0] = CHACHA_CONSTANTS[0];
@@ -183,6 +184,7 @@ impl Poly1305 {
         }
     }
 
+    #[inline(never)]
     fn process_block(&mut self, block: &[u8; 16], hibit: u32) {
         let t0 = read_u32_le(block, 0);
         let t1 = read_u32_le(block, 4);

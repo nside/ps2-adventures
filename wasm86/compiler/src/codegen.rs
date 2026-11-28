@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::runtime::{
-    emit_import, COM_PREAMBLE, DOS_RUNTIME_HEAD, ELKS_DATA_PREAMBLE, ELKS_PREAMBLE, EXE_PREAMBLE,
-    RUNTIME_MATH,
+    adapt_import_for_far_call, elks_multiseg_entry, emit_import, COM_PREAMBLE, DOS_RUNTIME_HEAD,
+    ELKS_DATA_PREAMBLE, ELKS_MULTISEG_INIT, ELKS_PREAMBLE, EXE_PREAMBLE, RUNTIME_MATH,
 };
 use crate::wasm::*;
 use crate::OutputFormat;
@@ -238,6 +238,51 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
         used_imports.insert(imp.name.clone());
     }
 
+    // Validate active data segments before emitting `__init_data` and data blobs.
+    let mut total_data_bytes: usize = 0;
+    for (di, seg) in m.data.iter().enumerate() {
+        if seg.bytes.is_empty() {
+            continue;
+        }
+        let end = seg.offset as usize + seg.bytes.len();
+        if end > 65_536 {
+            return Err(format!(
+                "data segment #{di} (offset {}, len {}) exceeds 64 KB linear memory",
+                seg.offset,
+                seg.bytes.len()
+            ));
+        }
+        total_data_bytes += seg.bytes.len();
+    }
+    if format == OutputFormat::Exe && total_data_bytes > 65_536 {
+        return Err(format!(
+            "total active data ({total_data_bytes} bytes) exceeds 64 KB .EXE init data segment"
+        ));
+    }
+    if format == OutputFormat::Elks && total_data_bytes > 48 * 1024 {
+        return Err(format!(
+            "total active data ({total_data_bytes} bytes) exceeds 48 KB ELKS init data budget"
+        ));
+    }
+
+    // Emit all defined WASM functions first (near calls) so ELKS can check if
+    // the module fits in a single 64 KB code segment or needs multi-segment far code.
+    let mut lbl_counter: u32 = 1;
+    let mut func_bodies: Vec<String> = Vec::with_capacity(m.funcs.len());
+    let mut total_est_code: usize = 5500;
+    for (def_idx, body) in m.funcs.iter().enumerate() {
+        let func_idx = (m.imports.len() + def_idx) as u32;
+        let mut body_asm = String::new();
+        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, false)?;
+        let final_body = if peephole { crate::peephole::optimize(&body_asm) } else { body_asm };
+        total_est_code += estimate_asm_bytes(&final_body);
+        func_bodies.push(final_body);
+    }
+
+    if format == OutputFormat::Elks && total_est_code > 56_000 {
+        return emit_elks_multiseg(m, entry_idx, &used_imports, peephole);
+    }
+
     let mut asm = String::with_capacity(64 * 1024);
     match format {
         OutputFormat::Com => {
@@ -272,16 +317,8 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
     }
 
     // Build indirect call table (`__table_funcs` and `__table_types`)
-    let mut table_len = m.table_min as usize;
-    for seg in &m.elements {
-        table_len = table_len.max(seg.offset as usize + seg.func_indices.len());
-    }
-    let mut table_entries: Vec<Option<u32>> = vec![None; table_len];
-    for seg in &m.elements {
-        for (i, &fidx) in seg.func_indices.iter().enumerate() {
-            table_entries[seg.offset as usize + i] = Some(fidx);
-        }
-    }
+    let table_entries = build_table_entries(m);
+    let table_len = table_entries.len();
     let mut tables_and_globals = String::new();
     writeln!(tables_and_globals, "align 2").unwrap();
     writeln!(tables_and_globals, "__table_len equ {table_len}").unwrap();
@@ -292,128 +329,18 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
             None => writeln!(tables_and_globals, "    dw __trap").unwrap(),
         }
     }
-    writeln!(tables_and_globals, "__table_types:").unwrap();
-    for entry in &table_entries {
-        match entry {
-            Some(fidx) => {
-                let ty = m.func_type(*fidx)?;
-                // Canonical type id: first matching index in `m.types` so duplicate
-                // identical signatures compare equal per WebAssembly spec!
-                let canon = m.types.iter().position(|t| t == ty).unwrap_or(0);
-                writeln!(tables_and_globals, "    dw {canon}").unwrap();
-            }
-            None => writeln!(tables_and_globals, "    dw 0xFFFF").unwrap(),
-        }
-    }
-    tables_and_globals.push('\n');
-
-    // Globals (in CS/DS for DOS, or in `.data` DS segment for ELKS separate I&D)
-    writeln!(tables_and_globals, "align 2").unwrap();
-    for (gi, g) in m.globals.iter().enumerate() {
-        match g.init {
-            ConstVal::I32(v) => {
-                let u = v as u32;
-                writeln!(tables_and_globals, "__global_{gi}: dw 0x{:04X}, 0x{:04X}", u & 0xFFFF, u >> 16)
-                    .unwrap();
-            }
-            ConstVal::I64(v) => {
-                let u = v as u64;
-                writeln!(
-                    tables_and_globals,
-                    "__global_{gi}: dw 0x{:04X}, 0x{:04X}, 0x{:04X}, 0x{:04X}",
-                    u & 0xFFFF,
-                    (u >> 16) & 0xFFFF,
-                    (u >> 32) & 0xFFFF,
-                    (u >> 48) & 0xFFFF
-                )
-                .unwrap();
-            }
-        }
-    }
-    tables_and_globals.push('\n');
+    emit_table_types_and_globals(&mut tables_and_globals, m, &table_entries)?;
 
     if format != OutputFormat::Elks {
         asm.push_str(&tables_and_globals);
     }
 
-    // Emit all defined WASM functions
-    let mut lbl_counter: u32 = 1;
-    for (def_idx, body) in m.funcs.iter().enumerate() {
-        let func_idx = (m.imports.len() + def_idx) as u32;
-        let mut body_asm = String::new();
-        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter)?;
-        if peephole {
-            asm.push_str(&crate::peephole::optimize(&body_asm));
-        } else {
-            asm.push_str(&body_asm);
-        }
-    }
-
-    // Validate active data segments before emitting `__init_data` and data blobs.
-    let mut total_data_bytes: usize = 0;
-    for (di, seg) in m.data.iter().enumerate() {
-        if seg.bytes.is_empty() {
-            continue;
-        }
-        let end = seg.offset as usize + seg.bytes.len();
-        if end > 65_536 {
-            return Err(format!(
-                "data segment #{di} (offset {}, len {}) exceeds 64 KB linear memory",
-                seg.offset,
-                seg.bytes.len()
-            ));
-        }
-        total_data_bytes += seg.bytes.len();
-    }
-    if format == OutputFormat::Exe && total_data_bytes > 65_536 {
-        return Err(format!(
-            "total active data ({total_data_bytes} bytes) exceeds 64 KB .EXE init data segment"
-        ));
-    }
-    if format == OutputFormat::Elks && total_data_bytes > 48 * 1024 {
-        return Err(format!(
-            "total active data ({total_data_bytes} bytes) exceeds 48 KB ELKS init data budget"
-        ));
+    for body in &func_bodies {
+        asm.push_str(body);
     }
 
     // Emit active data segments initializer
-    writeln!(asm, "__init_data:").unwrap();
-    if total_data_bytes > 0 {
-        if format == OutputFormat::Elks {
-            writeln!(asm, "    mov  es, [__mem_seg]").unwrap();
-        } else {
-            writeln!(asm, "    mov  es, [cs:__mem_seg]").unwrap();
-        }
-        if format == OutputFormat::Exe {
-            writeln!(asm, "    mov  ax, cs").unwrap();
-            writeln!(asm, "    add  ax, __data_para").unwrap();
-            writeln!(asm, "    mov  ds, ax").unwrap();
-        }
-        for (di, seg) in m.data.iter().enumerate() {
-            if seg.bytes.is_empty() {
-                continue;
-            }
-            if format == OutputFormat::Exe {
-                writeln!(asm, "    mov  si, __data_{di} - __data_base").unwrap();
-            } else {
-                writeln!(asm, "    mov  si, __data_{di}").unwrap();
-            }
-            writeln!(asm, "    mov  di, 0x{:04X}", seg.offset).unwrap();
-            let words = seg.bytes.len() / 2;
-            if words > 0 {
-                writeln!(asm, "    mov  cx, {words}").unwrap();
-                writeln!(asm, "    rep  movsw").unwrap();
-            }
-            if seg.bytes.len() % 2 != 0 {
-                writeln!(asm, "    movsb").unwrap();
-            }
-        }
-        if format == OutputFormat::Exe {
-            writeln!(asm, "    push cs").unwrap();
-            writeln!(asm, "    pop  ds").unwrap();
-        }
-    }
-    writeln!(asm, "    ret\n").unwrap();
+    emit_init_data(&mut asm, m, total_data_bytes, format);
 
     match format {
         OutputFormat::Com => {
@@ -492,6 +419,497 @@ fn func_symbol(m: &Module, func_idx: u32) -> String {
     } else {
         format!("__func_{func_idx}")
     }
+}
+
+fn fptr_symbol(m: &Module, func_idx: u32) -> String {
+    let idx = func_idx as usize;
+    if idx < m.imports.len() {
+        format!("__fptr_imp_{}", m.imports[idx].name)
+    } else {
+        format!("__fptr_func_{func_idx}")
+    }
+}
+
+fn build_table_entries(m: &Module) -> Vec<Option<u32>> {
+    let mut table_len = m.table_min as usize;
+    for seg in &m.elements {
+        table_len = table_len.max(seg.offset as usize + seg.func_indices.len());
+    }
+    let mut table_entries: Vec<Option<u32>> = vec![None; table_len];
+    for seg in &m.elements {
+        for (i, &fidx) in seg.func_indices.iter().enumerate() {
+            table_entries[seg.offset as usize + i] = Some(fidx);
+        }
+    }
+    table_entries
+}
+
+fn emit_table_types_and_globals(
+    out: &mut String,
+    m: &Module,
+    table_entries: &[Option<u32>],
+) -> Result<(), String> {
+    writeln!(out, "__table_types:").unwrap();
+    for entry in table_entries {
+        match entry {
+            Some(fidx) => {
+                let ty = m.func_type(*fidx)?;
+                let canon = m.types.iter().position(|t| t == ty).unwrap_or(0);
+                writeln!(out, "    dw {canon}").unwrap();
+            }
+            None => writeln!(out, "    dw 0xFFFF").unwrap(),
+        }
+    }
+    out.push('\n');
+
+    writeln!(out, "align 2").unwrap();
+    for (gi, g) in m.globals.iter().enumerate() {
+        match g.init {
+            ConstVal::I32(v) => {
+                let u = v as u32;
+                writeln!(out, "__global_{gi}: dw 0x{:04X}, 0x{:04X}", u & 0xFFFF, u >> 16).unwrap();
+            }
+            ConstVal::I64(v) => {
+                let u = v as u64;
+                writeln!(
+                    out,
+                    "__global_{gi}: dw 0x{:04X}, 0x{:04X}, 0x{:04X}, 0x{:04X}",
+                    u & 0xFFFF,
+                    (u >> 16) & 0xFFFF,
+                    (u >> 32) & 0xFFFF,
+                    (u >> 48) & 0xFFFF
+                )
+                .unwrap();
+            }
+        }
+    }
+    out.push('\n');
+    Ok(())
+}
+
+fn emit_init_data(asm: &mut String, m: &Module, total_data_bytes: usize, format: OutputFormat) {
+    writeln!(asm, "__init_data:").unwrap();
+    if total_data_bytes > 0 {
+        if format == OutputFormat::Elks {
+            writeln!(asm, "    mov  es, [__mem_seg]").unwrap();
+        } else {
+            writeln!(asm, "    mov  es, [cs:__mem_seg]").unwrap();
+        }
+        if format == OutputFormat::Exe {
+            writeln!(asm, "    mov  ax, cs").unwrap();
+            writeln!(asm, "    add  ax, __data_para").unwrap();
+            writeln!(asm, "    mov  ds, ax").unwrap();
+        }
+        for (di, seg) in m.data.iter().enumerate() {
+            if seg.bytes.is_empty() {
+                continue;
+            }
+            if format == OutputFormat::Exe {
+                writeln!(asm, "    mov  si, __data_{di} - __data_base").unwrap();
+            } else {
+                writeln!(asm, "    mov  si, __data_{di}").unwrap();
+            }
+            writeln!(asm, "    mov  di, 0x{:04X}", seg.offset).unwrap();
+            let words = seg.bytes.len() / 2;
+            if words > 0 {
+                writeln!(asm, "    mov  cx, {words}").unwrap();
+                writeln!(asm, "    rep  movsw").unwrap();
+            }
+            if seg.bytes.len() % 2 != 0 {
+                writeln!(asm, "    movsb").unwrap();
+            }
+        }
+        if format == OutputFormat::Exe {
+            writeln!(asm, "    push cs").unwrap();
+            writeln!(asm, "    pop  ds").unwrap();
+        }
+    }
+    writeln!(asm, "    ret\n").unwrap();
+}
+
+/// Per-instruction upper-bound byte estimate for 8086 NASM emitted by `codegen`.
+/// Distinguishes 1-byte register ops, 2-byte reg-reg/short-jcc ops, 3-4 byte memory ops,
+/// and 6-byte mem+imm16 ops so neither i32-heavy nor i64-heavy segments overflow 64 KB.
+fn estimate_asm_bytes(body: &str) -> usize {
+    let mut bytes = 16usize;
+    for line in body.lines() {
+        let code = line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() || code.ends_with(':') || code.starts_with("align") {
+            continue;
+        }
+        let (op, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+        let rest = rest.trim();
+        bytes += match op {
+            "dw" => 2,
+            "db" => rest.split(',').count(),
+            "ret" | "retf" | "cld" | "std" | "cwd" | "cbw" | "nop" | "movsb" | "movsw" | "stosb"
+            | "stosw" | "lodsb" | "lodsw" | "xchg" => 1,
+            "push" | "pop" | "inc" | "dec" => {
+                if rest.contains('[') {
+                    4
+                } else {
+                    1
+                }
+            }
+            "call" | "jmp" => {
+                if rest.contains('[') {
+                    4
+                } else if rest.starts_with("short") {
+                    2
+                } else {
+                    3
+                }
+            }
+            _ if op.starts_with('j') || op == "loop" => 2,
+            _ => {
+                let has_mem = rest.contains('[');
+                let has_seg_override = rest.contains("es:") || rest.contains("cs:") || rest.contains("ds:");
+                let seg_extra = usize::from(has_seg_override);
+                if !has_mem {
+                    if let Some((_, rhs)) = rest.split_once(',') {
+                        let rhs = rhs.trim();
+                        if rhs.starts_with("0x")
+                            || rhs.starts_with('-')
+                            || rhs.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        {
+                            3
+                        } else {
+                            2
+                        }
+                    } else {
+                        2
+                    }
+                } else {
+                    let has_imm = rest.split_once(',').is_some_and(|(_, rhs)| {
+                        let r = rhs.trim();
+                        r.starts_with("0x")
+                            || r.starts_with('-')
+                            || r.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    });
+                    4 + seg_extra + if has_imm { 2 } else { 0 }
+                }
+            }
+        };
+    }
+    bytes
+}
+
+/// Rewrites `__rt_*` calls and `__trap` jumps in a function placed in code segment `seg_idx > 0`.
+fn rewrite_far_seg_body(body: &str, seg_idx: usize, used_far_rt: &mut BTreeSet<String>) -> String {
+    let mut out = String::with_capacity(body.len() + 64);
+    for line in body.lines() {
+        let trimmed = line.split(';').next().unwrap_or("").trim();
+        if let Some(rt_name) = trimmed.strip_prefix("call __rt_") {
+            let name = rt_name.trim();
+            used_far_rt.insert(name.to_string());
+            writeln!(out, "    call far [__fptr_rt_{name}]").unwrap();
+        } else if trimmed == "jmp  near __trap" || trimmed == "jmp near __trap" {
+            writeln!(out, "    jmp  near __trap_s{seg_idx}").unwrap();
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Emits a multi-segment ELKS Linux-8086 executable using far calls via a `DS` pointer table:
+/// - 2 code segments (<= 128 KB code): ELKS medium-model `a.out` (`hlen = 64`, `tseg` + `esh_ftseg`, zero relocs).
+/// - 3..=4 code segments (<= 256 KB code): ELKS OS/2 `NE` (`MZ` + `NE`, `K` code segs + 1 auto data seg, `K` relocs).
+fn emit_elks_multiseg(
+    m: &Module,
+    entry_idx: u32,
+    used_imports: &BTreeSet<String>,
+    peephole: bool,
+) -> Result<String, String> {
+    const MAX_ELKS_CODE_SEGS: usize = 4; // ELKS MAX_SEGS = 5 (4 code + 1 data)
+
+    let mut lbl_counter: u32 = 1;
+    let mut func_bodies: Vec<String> = Vec::with_capacity(m.funcs.len());
+    let mut func_ests: Vec<usize> = Vec::with_capacity(m.funcs.len());
+    for (def_idx, body) in m.funcs.iter().enumerate() {
+        let func_idx = (m.imports.len() + def_idx) as u32;
+        let mut body_asm = String::new();
+        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, true)?;
+        let final_body = if peephole { crate::peephole::optimize(&body_asm) } else { body_asm };
+        func_ests.push(estimate_asm_bytes(&final_body));
+        func_bodies.push(final_body);
+    }
+
+    // Greedy bin-pack functions across 2..=4 code segments using our upper-bound byte estimator.
+    let pack = |seg0_cap: usize, seg_cap: usize| -> Option<(usize, Vec<usize>)> {
+        let mut seg_of = vec![0usize; func_bodies.len()];
+        let mut cur_seg = 0usize;
+        let mut cur_used = 7500usize; // seg 0 overhead: entry + RUNTIME_MATH + imports + far trampolines + __init_data
+        for (i, &est) in func_ests.iter().enumerate() {
+            let cap = if cur_seg == 0 { seg0_cap } else { seg_cap };
+            if est > seg_cap {
+                return None;
+            }
+            if cur_used + est > cap {
+                cur_seg += 1;
+                if cur_seg >= MAX_ELKS_CODE_SEGS {
+                    return None;
+                }
+                cur_used = 32; // __trap_s{k} stub
+            }
+            seg_of[i] = cur_seg;
+            cur_used += est;
+        }
+        Some(((cur_seg + 1).max(2), seg_of))
+    };
+
+    let (num_segs, mut seg_of) = pack(60_000, 62_000).or_else(|| pack(63_500, 64_800)).ok_or_else(|| {
+        "ELKS program exceeds 4-segment (256 KB) multi-segment code limit (MAX_SEGS=5)".to_string()
+    })?;
+
+    // Ensure every segment 0..num_segs has at least one byte (required by OS/2 NE loader).
+    if num_segs == 2 && !seg_of.contains(&1) && !seg_of.is_empty() {
+        *seg_of.last_mut().unwrap() = 1;
+    }
+
+    // Rewrite functions in segments 1..num_segs and collect referenced `__rt_*` trampolines.
+    let mut used_far_rt: BTreeSet<String> = BTreeSet::new();
+    let mut seg_funcs: Vec<Vec<String>> = vec![Vec::new(); num_segs];
+    for (def_idx, body) in func_bodies.into_iter().enumerate() {
+        let s = seg_of[def_idx];
+        if s == 0 {
+            seg_funcs[0].push(body);
+        } else {
+            seg_funcs[s].push(rewrite_far_seg_body(&body, s, &mut used_far_rt));
+        }
+    }
+
+    let is_ne = num_segs >= 3;
+    let total_data_bytes: usize = m.data.iter().map(|s| s.bytes.len()).sum();
+    let table_entries = build_table_entries(m);
+    let table_len = table_entries.len();
+
+    let mut asm = String::with_capacity(128 * 1024);
+    writeln!(asm, "; ============================================================================").unwrap();
+    if is_ne {
+        writeln!(
+            asm,
+            "; Generated by wasm86: #![no_std] Rust -> ELKS Linux-8086 OS/2 NE ({num_segs} code segs)"
+        )
+        .unwrap();
+    } else {
+        writeln!(asm, "; Generated by wasm86: #![no_std] Rust -> ELKS Linux-8086 Medium a.out (2 code segs)")
+            .unwrap();
+    }
+    writeln!(asm, "; ============================================================================").unwrap();
+    writeln!(asm, "BITS 16").unwrap();
+    writeln!(asm, "CPU 8086\n").unwrap();
+
+    if !is_ne {
+        // 64-byte ELKS medium-model Minix a.out header (EXEC_FARTEXT_HDR_SIZE = 32 + 32)
+        writeln!(asm, "section hdr start=0 vstart=0").unwrap();
+        writeln!(asm, "__hdr_start:").unwrap();
+        writeln!(asm, "    dd 0x04300301                       ; MINIX_SPLITID_AHISTORICAL").unwrap();
+        writeln!(asm, "    db 64                               ; hlen = EXEC_FARTEXT_HDR_SIZE").unwrap();
+        writeln!(asm, "    db 0                                ; reserved1").unwrap();
+        writeln!(asm, "    dw 1                                ; version 1").unwrap();
+        writeln!(asm, "    dd __text0_size                     ; tseg (near text bytes, mult of 16)")
+            .unwrap();
+        writeln!(asm, "    dd __data_size                      ; dseg").unwrap();
+        writeln!(asm, "    dd 512                              ; bseg (__elks_buf)").unwrap();
+        writeln!(asm, "    dd 0                                ; entry (CS:0000)").unwrap();
+        writeln!(asm, "    dw 0x0100                           ; chmem").unwrap();
+        writeln!(asm, "    dw __stack_size                     ; minstack").unwrap();
+        writeln!(asm, "    dd 0                                ; syms").unwrap();
+        writeln!(asm, "    dd 0, 0, 0, 0                       ; msh_trsize, msh_drsize, tbase, dbase")
+            .unwrap();
+        writeln!(asm, "    dd __text1_size                     ; esh_ftseg (far text bytes)").unwrap();
+        writeln!(asm, "    dd 0                                ; esh_ftrsize").unwrap();
+        writeln!(asm, "    dw 0, 0, 0, 0                       ; esh_compr_*, reserved\n").unwrap();
+        writeln!(asm, "section text0 follows=hdr align=1 vstart=0").unwrap();
+    } else {
+        // ELKS OS/2 v1.x NE multi-segment executable (MZ 64B + NE 64B + segment table)
+        let auto_data_seg = num_segs + 1;
+        writeln!(asm, "section hdr start=0 vstart=0").unwrap();
+        writeln!(asm, "__hdr_start:").unwrap();
+        writeln!(asm, "    db \"MZ\"").unwrap();
+        writeln!(asm, "    times 0x3C - ($ - $$) db 0").unwrap();
+        writeln!(asm, "    dd 0x00000040                       ; ext_hdr_offset = 64").unwrap();
+        // OS/2 NE header at 0x40 (64 bytes)
+        writeln!(asm, "    db \"NE\"                             ; +0x00 magic").unwrap();
+        writeln!(asm, "    db 0, 0                             ; +0x02 linker ver/rev").unwrap();
+        writeln!(asm, "    dw 0, 0                             ; +0x04 entry table").unwrap();
+        writeln!(asm, "    dd 0                                ; +0x08 crc32").unwrap();
+        writeln!(asm, "    db 0x02, 0x00                       ; +0x0C NEPRG_FLG_MULTIPLEDATA").unwrap();
+        writeln!(
+            asm,
+            "    dw {auto_data_seg}                                ; +0x0E auto_data_segment (1-based)"
+        )
+        .unwrap();
+        writeln!(asm, "    dw 0x0100                           ; +0x10 heap_size").unwrap();
+        writeln!(asm, "    dw __stack_size                     ; +0x12 stack_size").unwrap();
+        writeln!(asm, "    dw 0                                ; +0x14 reg_ip").unwrap();
+        writeln!(asm, "    dw 1                                ; +0x16 reg_cs (1-based seg 1)").unwrap();
+        writeln!(asm, "    dw 0                                ; +0x18 reg_sp").unwrap();
+        writeln!(asm, "    dw {auto_data_seg}                                ; +0x1A reg_ss").unwrap();
+        writeln!(asm, "    dw {auto_data_seg}                                ; +0x1C num_segments").unwrap();
+        writeln!(asm, "    dw 0                                ; +0x1E num_modules").unwrap();
+        writeln!(asm, "    dw 0                                ; +0x20 non_resident_name_table_size")
+            .unwrap();
+        writeln!(asm, "    dw 64                               ; +0x22 segment_table_offset").unwrap();
+        writeln!(
+            asm,
+            "    dw 0, 0, 0, 0                       ; +0x24..0x2B resource/resname/modref/impname"
+        )
+        .unwrap();
+        writeln!(asm, "    dd 0                                ; +0x2C non_resident_name_table_offset")
+            .unwrap();
+        writeln!(asm, "    dw 0                                ; +0x30 num_movable_entries").unwrap();
+        writeln!(asm, "    dw 4                                ; +0x32 file_alignment_shift_count (16B)")
+            .unwrap();
+        writeln!(asm, "    dw 0                                ; +0x34 num_resource_entries").unwrap();
+        writeln!(asm, "    db 1, 0                             ; +0x36 NETARGET_OS2, os2_flags").unwrap();
+        writeln!(asm, "    dw 0, 0, 0                          ; +0x38..0x3D thunks/swap").unwrap();
+        writeln!(asm, "    db 0, 0                             ; +0x3E..0x3F win rev/ver").unwrap();
+        // Segment table at 0x80 ((num_segs + 1) * 8 bytes)
+        let mut off_expr = String::from("__hdr_size");
+        for s in 0..num_segs {
+            writeln!(asm, "    dw (({off_expr}) >> 4), __text{s}_size, 0x0040, __text{s}_size").unwrap();
+            write!(off_expr, " + __text{s}_padded").unwrap();
+        }
+        writeln!(asm, "    dw (({off_expr}) >> 4), __data_size, 0x0141, (__data_size + 512)").unwrap();
+        writeln!(asm, "    align 16, db 0").unwrap();
+        writeln!(asm, "__hdr_end:").unwrap();
+        writeln!(asm, "__hdr_size equ (__hdr_end - __hdr_start)\n").unwrap();
+        writeln!(asm, "section text0 follows=hdr align=1 vstart=0").unwrap();
+    }
+
+    // Segment 0: entry, runtime, far-call adapted imports, far runtime trampolines, __init_data, seg-0 funcs
+    writeln!(asm, "__text0_start:").unwrap();
+    asm.push_str(elks_multiseg_entry(!is_ne));
+    asm.push_str(ELKS_MULTISEG_INIT);
+    asm.push_str(RUNTIME_MATH);
+    asm.push('\n');
+
+    writeln!(asm, "__entry_start:").unwrap();
+    if let Some(s) = m.start_func {
+        if s != entry_idx {
+            writeln!(asm, "    call far [{}]", fptr_symbol(m, s)).unwrap();
+        }
+    }
+    writeln!(asm, "    call far [{}]", fptr_symbol(m, entry_idx)).unwrap();
+    writeln!(asm, "    ret\n").unwrap();
+
+    for name in used_imports {
+        let raw = emit_import(name, OutputFormat::Elks).unwrap();
+        asm.push_str(&adapt_import_for_far_call(raw));
+        asm.push('\n');
+    }
+
+    // Far-call trampolines in seg 0 for `__rt_*` helpers called from segments 1..num_segs.
+    for rt_name in &used_far_rt {
+        writeln!(asm, "__far_rt_{rt_name}:\n    call __rt_{rt_name}\n    retf").unwrap();
+    }
+    asm.push('\n');
+
+    emit_init_data(&mut asm, m, total_data_bytes, OutputFormat::Elks);
+
+    for body in &seg_funcs[0] {
+        asm.push_str(body);
+    }
+    if !is_ne {
+        writeln!(asm, "align 16, db 0").unwrap();
+        writeln!(asm, "__text0_end:\n").unwrap();
+    } else {
+        writeln!(asm, "align 2, db 0").unwrap();
+        writeln!(asm, "__text0_end:").unwrap();
+        writeln!(asm, "align 16, db 0").unwrap();
+        writeln!(asm, "__text0_pad_end:\n").unwrap();
+    }
+
+    // Code segments 1..num_segs
+    for (s, bodies) in seg_funcs.iter().enumerate().skip(1) {
+        writeln!(asm, "section text{s} follows=text{} align=1 vstart=0", s - 1).unwrap();
+        writeln!(asm, "__text{s}_start:").unwrap();
+        writeln!(asm, "__trap_s{s}:\n    jmp  far [__fptr_trap]\n").unwrap();
+        for body in bodies {
+            asm.push_str(body);
+        }
+        writeln!(asm, "align 2, db 0").unwrap();
+        writeln!(asm, "__text{s}_end:").unwrap();
+        if is_ne {
+            writeln!(asm, "align 16, db 0").unwrap();
+            writeln!(asm, "__text{s}_pad_end:").unwrap();
+        }
+        asm.push('\n');
+    }
+
+    // Data segment (DS == SS)
+    writeln!(asm, "section data follows=text{} align=1 vstart=0", num_segs - 1).unwrap();
+    asm.push_str(ELKS_DATA_PREAMBLE);
+    writeln!(asm, "align 2").unwrap();
+    writeln!(asm, "__cs_table:").unwrap();
+    writeln!(asm, "    times {num_segs} dw 0").unwrap();
+    writeln!(asm, "__far_ptr_start:").unwrap();
+    writeln!(asm, "__fptr_trap: dw __trap, 0").unwrap();
+    for name in used_imports {
+        writeln!(asm, "__fptr_imp_{name}: dw __imp_{name}, 0").unwrap();
+    }
+    for rt_name in &used_far_rt {
+        writeln!(asm, "__fptr_rt_{rt_name}: dw __far_rt_{rt_name}, 0").unwrap();
+    }
+    for (def_idx, &s) in seg_of.iter().enumerate() {
+        let func_idx = (m.imports.len() + def_idx) as u32;
+        writeln!(asm, "__fptr_func_{func_idx}: dw __func_{func_idx}, {s}").unwrap();
+    }
+    writeln!(asm, "__table_len equ {table_len}").unwrap();
+    writeln!(asm, "__table_funcs:").unwrap();
+    for entry in &table_entries {
+        match entry {
+            Some(fidx) => {
+                let s = if (*fidx as usize) < m.imports.len() {
+                    0
+                } else {
+                    seg_of[*fidx as usize - m.imports.len()]
+                };
+                writeln!(asm, "    dw {}, {s}", func_symbol(m, *fidx)).unwrap();
+            }
+            None => writeln!(asm, "    dw __trap, 0").unwrap(),
+        }
+    }
+    writeln!(asm, "__far_ptr_end:\n").unwrap();
+
+    emit_table_types_and_globals(&mut asm, m, &table_entries)?;
+
+    for (di, seg) in m.data.iter().enumerate() {
+        if seg.bytes.is_empty() {
+            continue;
+        }
+        writeln!(asm, "__data_{di}:").unwrap();
+        for chunk in seg.bytes.chunks(16) {
+            let hex: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
+            writeln!(asm, "    db {}", hex.join(", ")).unwrap();
+        }
+    }
+    writeln!(asm, "align 2, db 0").unwrap();
+    writeln!(asm, "__data_end:").unwrap();
+    writeln!(asm, "__elks_buf   equ (__data_end - __data_base)").unwrap();
+    for s in 0..num_segs {
+        writeln!(asm, "__text{s}_size equ (__text{s}_end - __text{s}_start)").unwrap();
+        if is_ne {
+            writeln!(asm, "__text{s}_padded equ (__text{s}_pad_end - __text{s}_start)").unwrap();
+        }
+    }
+    writeln!(asm, "__data_size  equ (__data_end - __data_base)").unwrap();
+    writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
+
+    if is_ne {
+        // OS/2 NE relocation table immediately following the data segment bytes!
+        writeln!(asm, "\nsection reloc follows=data align=1 vstart=0").unwrap();
+        writeln!(asm, "    dw {num_segs}                                ; ne_reloc_num").unwrap();
+        for s in 0..num_segs {
+            writeln!(asm, "    db 2, 0\n    dw __cs_table + {}\n    db {}, 0\n    dw 0", s * 2, s + 1)
+                .unwrap();
+        }
+    }
+
+    Ok(asm)
 }
 
 fn stack_words(val_stack: &[ValType]) -> usize {
@@ -734,16 +1152,19 @@ fn emit_function(
     func_idx: u32,
     body: &FunctionBody,
     lbl: &mut u32,
+    far_code: bool,
 ) -> Result<(), String> {
     let ftype =
         m.types.get(body.type_idx as usize).ok_or_else(|| format!("bad type index in func {func_idx}"))?;
 
     // Compute BP offsets for parameters and non-param locals.
-    // Caller pushed param 0 first, ..., param K-1 last, then `call` pushed 2-byte IP,
-    // then `push bp` pushed 2-byte BP -> `[bp + 4]` is the lowest word of the last param!
+    // Caller pushed param 0 first, ..., param K-1 last, then `call` pushed 2-byte IP
+    // (or 4-byte CS:IP in far-call mode), then `push bp` pushed 2-byte BP ->
+    // `[bp + 4]` (near) or `[bp + 6]` (far) is the lowest word of the last param!
     let total_param_bytes: i32 = ftype.params.iter().map(|t| t.bytes() as i32).sum();
     let mut locals = Vec::with_capacity(ftype.params.len() + body.locals.len());
-    let mut cur_param_top = 4 + total_param_bytes;
+    let param_base = if far_code { 6 } else { 4 };
+    let mut cur_param_top = param_base + total_param_bytes;
     for &pty in &ftype.params {
         cur_param_top -= pty.bytes() as i32;
         locals.push(LocalSlot { ty: pty, bp_off: cur_param_top });
@@ -1004,7 +1425,11 @@ fn emit_function(
                     pop_ty(&mut val_stack, pty, func_idx)?;
                 }
                 let arg_words: usize = cty.params.iter().map(|t| t.words()).sum();
-                writeln!(asm, "    call {}", func_symbol(m, callee)).unwrap();
+                if far_code {
+                    writeln!(asm, "    call far [{}]", fptr_symbol(m, callee)).unwrap();
+                } else {
+                    writeln!(asm, "    call {}", func_symbol(m, callee)).unwrap();
+                }
                 if arg_words > 0 {
                     writeln!(asm, "    add  sp, {}", arg_words * 2).unwrap();
                 }
@@ -1038,7 +1463,12 @@ fn emit_function(
                 writeln!(asm, "    jmp  near __trap").unwrap();
                 writeln!(asm, ".L{ok_l}:").unwrap();
                 let arg_words: usize = cty.params.iter().map(|t| t.words()).sum();
-                writeln!(asm, "    call [__table_funcs+bx]").unwrap();
+                if far_code {
+                    writeln!(asm, "    shl  bx, 1").unwrap();
+                    writeln!(asm, "    call far [__table_funcs+bx]").unwrap();
+                } else {
+                    writeln!(asm, "    call [__table_funcs+bx]").unwrap();
+                }
                 if arg_words > 0 {
                     writeln!(asm, "    add  sp, {}", arg_words * 2).unwrap();
                 }
@@ -2018,7 +2448,11 @@ fn emit_function(
     }
     writeln!(asm, "    mov  sp, bp").unwrap();
     writeln!(asm, "    pop  bp").unwrap();
-    writeln!(asm, "    ret\n").unwrap();
+    if far_code {
+        writeln!(asm, "    retf\n").unwrap();
+    } else {
+        writeln!(asm, "    ret\n").unwrap();
+    }
 
     Ok(())
 }

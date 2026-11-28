@@ -173,6 +173,7 @@ impl Sha256 {
         out
     }
 
+    #[inline(never)]
     fn compress(&mut self, block: &[u8; BLOCK_LEN]) {
         // Rolling 16-word message schedule keeps stack usage to 64 bytes.
         let mut w = [0u32; 16];

@@ -298,7 +298,7 @@ fn dead_from(
         }
         match n.op {
             "jmp" => return n.args.len() == 1 && follow(n.args[0], visited),
-            "ret" => return !matches!(reg, "ax" | "dx"),
+            "ret" | "retf" => return !matches!(reg, "ax" | "dx"),
             "jcxz" | "loop" if reg == "cx" => return false,
             op if op.starts_with('j') || op == "loop" => {
                 if n.args.len() != 1 || !follow(n.args[0], visited) {

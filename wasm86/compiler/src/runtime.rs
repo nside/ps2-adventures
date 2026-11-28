@@ -233,6 +233,131 @@ __tmp64_q:      dq 0
 __tmp64_r:      dq 0
 "#;
 
+/// Startup body for ELKS multi-segment executables (2-seg medium `a.out` or 3..4-seg OS/2 `NE`).
+/// Runs in `text0` (`CS` = segment 0) with `DS = SS` = data segment.
+/// If `compute_cs_table` is true (2-seg medium `a.out`), fills `[__cs_table+0..4]` from `CS`;
+/// otherwise (OS/2 `NE`), the ELKS kernel already relocated `[__cs_table]` via `NEFIXSRC_SEGMENT`.
+pub fn elks_multiseg_entry(compute_cs_table: bool) -> &'static str {
+    if compute_cs_table {
+        r#"__image_start:
+entry:
+    cld
+    mov  [__elks_init_sp], sp           ; preserve ELKS argc/argv/envp on stack
+    mov  ax, cs
+    mov  [__cs_table+0], ax
+    add  ax, __text0_size >> 4
+    mov  [__cs_table+2], ax
+    jmp  short .patch_fptrs
+"#
+    } else {
+        r#"__image_start:
+entry:
+    cld
+    mov  [__elks_init_sp], sp           ; preserve ELKS argc/argv/envp on stack
+"#
+    }
+}
+
+pub const ELKS_MULTISEG_INIT: &str = r#".patch_fptrs:
+    mov  si, __far_ptr_start
+    mov  cx, (__far_ptr_end - __far_ptr_start) / 4
+    jcxz .fptrs_done
+.fptrs_lp:
+    mov  bx, [si+2]
+    shl  bx, 1
+    mov  ax, [__cs_table+bx]
+    mov  [si+2], ax
+    add  si, 4
+    loop .fptrs_lp
+.fptrs_done:
+
+    ; Allocate a fresh 64 KB (0x1000 paragraphs) linear memory segment from ELKS.
+    mov  ax, 82                         ; SYS_fmemalloc
+    mov  bx, 0x1000                     ; 4096 paragraphs = 65536 bytes
+    mov  cx, __mem_seg                  ; &seg in DS
+    int  0x80
+    test ax, ax
+    js   __oom
+
+    ; Zero-fill the entire 64 KB linear memory segment (32,768 words).
+    mov  es, [__mem_seg]
+    xor  di, di
+    xor  ax, ax
+    mov  cx, 0x8000
+    rep  stosw
+
+    ; Copy active WASM data segments from DS into ES linear memory.
+    call __init_data
+
+    ; Run exported _start() and exit cleanly on return.
+    mov  es, [__mem_seg]
+    call __entry_start
+    xor  bx, bx
+    mov  ax, 1                          ; SYS_exit(0)
+    int  0x80
+
+__oom:
+    mov  ax, 4                          ; SYS_write
+    mov  bx, 2                          ; stderr
+    mov  cx, __msg_oom
+    mov  dx, __msg_oom_len
+    int  0x80
+    mov  ax, 1                          ; SYS_exit(1)
+    mov  bx, 1
+    int  0x80
+
+__trap:
+    cld
+    mov  ax, 4                          ; SYS_write
+    mov  bx, 2                          ; stderr
+    mov  cx, __msg_trap
+    mov  dx, __msg_trap_len
+    int  0x80
+    mov  ax, 1                          ; SYS_exit(255)
+    mov  bx, 255
+    int  0x80
+
+"#;
+
+/// Adapts a near-call ELKS host import (`[bp+4]` args, `ret`) to the far-call
+/// convention (`[bp+6]` args, `retf`) used in multi-segment ELKS executables.
+pub fn adapt_import_for_far_call(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 32);
+    for line in src.lines() {
+        let (code, comment) = match line.find(';') {
+            Some(i) => (&line[..i], &line[i..]),
+            None => (line, ""),
+        };
+        if code.trim() == "ret" {
+            out.push_str("    retf");
+            if !comment.is_empty() {
+                out.push(' ');
+                out.push_str(comment);
+            }
+            out.push('\n');
+            continue;
+        }
+        // Shift positive `[bp+N]` argument offsets by +2 for pushed return CS.
+        let mut rest = code;
+        while let Some(pos) = rest.find("[bp+") {
+            out.push_str(&rest[..pos + 4]);
+            let after = &rest[pos + 4..];
+            let digits_end = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_end > 0 && after.as_bytes().get(digits_end) == Some(&b']') {
+                let n: usize = after[..digits_end].parse().unwrap();
+                out.push_str(&(n + 2).to_string());
+                rest = &after[digits_end..];
+            } else {
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out.push_str(comment);
+        out.push('\n');
+    }
+    out
+}
+
 pub const DOS_RUNTIME_HEAD: &str = r#"__oom:
     push cs
     pop  ds

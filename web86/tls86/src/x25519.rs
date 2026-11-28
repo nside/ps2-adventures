@@ -10,6 +10,7 @@ const BASEPOINT: [u8; 32] = [
     9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+#[inline(never)]
 fn car25519(o: &mut Gf) {
     for i in 0..16 {
         o[i] += 1 << 16;
@@ -23,6 +24,7 @@ fn car25519(o: &mut Gf) {
     }
 }
 
+#[inline(never)]
 fn sel25519(p: &mut Gf, q: &mut Gf, b: i64) {
     let c = !(b - 1);
     for i in 0..16 {
@@ -32,6 +34,7 @@ fn sel25519(p: &mut Gf, q: &mut Gf, b: i64) {
     }
 }
 
+#[inline(never)]
 fn unpack25519(u: &[u8; 32]) -> Gf {
     let mut o = GF_ZERO;
     for i in 0..16 {
@@ -41,6 +44,7 @@ fn unpack25519(u: &[u8; 32]) -> Gf {
     o
 }
 
+#[inline(never)]
 fn pack25519(n: &Gf) -> [u8; 32] {
     let mut t = *n;
     car25519(&mut t);
@@ -66,12 +70,14 @@ fn pack25519(n: &Gf) -> [u8; 32] {
     out
 }
 
+#[inline(never)]
 fn gf_add(o: &mut Gf, a: &Gf, b: &Gf) {
     for i in 0..16 {
         o[i] = a[i] + b[i];
     }
 }
 
+#[inline(never)]
 fn gf_sub(o: &mut Gf, a: &Gf, b: &Gf) {
     for i in 0..16 {
         o[i] = a[i] - b[i];
@@ -94,6 +100,7 @@ fn gf_mul(o: &mut Gf, a: &Gf, b: &Gf) {
     car25519(o);
 }
 
+#[inline(never)]
 fn inv25519(o: &mut Gf, i: &Gf) {
     let mut c = *i;
     let mut tmp = GF_ZERO;
@@ -109,6 +116,7 @@ fn inv25519(o: &mut Gf, i: &Gf) {
 }
 
 /// Computes the RFC 7748 X25519 scalar multiplication `scalar * u`.
+#[inline(never)]
 pub fn x25519(mut scalar: [u8; 32], u: [u8; 32]) -> [u8; 32] {
     scalar[0] &= 248;
     scalar[31] &= 127;

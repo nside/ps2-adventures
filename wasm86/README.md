@@ -107,9 +107,12 @@ hardware stack in separate segments, so data-heavy programs easily exceed 64 KB.
 
 **Build an ELKS Linux-8086 executable**: pass `--format elks` (or use a `.elks`
 output extension, e.g. `wasm86 --format elks examples/elks_hello -o rhello`).
-This emits a standard 32-byte separate I&D Minix `a.out` binary (`CS` = up to
-64 KB pure code, `DS = SS` = data + 8 KB stack + syscall bounce buffer, `ES` =
-64 KB linear RAM allocated via `SYS_fmemalloc`) using ELKS's native `INT 80h`
+Small programs (`<= 64 KB` code) emit a 32-byte separate I&D Minix `a.out`
+binary (`CS` code, `DS = SS` data + 8 KB stack + syscall bounce buffer, `ES` =
+64 KB linear RAM allocated via `SYS_fmemalloc`). Larger programs automatically
+upgrade to multi-segment far-call code: **ELKS medium-model `a.out`** (64-byte
+header, 2 code segments up to 128 KB) or **ELKS OS/2 `NE`** (3–4 code segments
+up to 256 KB, matching ELKS `MAX_SEGS = 5`), using ELKS's native `INT 80h`
 POSIX/socket ABI via `wasm86_sdk::elks`.
 
 **Investigate a suspected miscompile**: rebuild with `--no-peephole`. If the

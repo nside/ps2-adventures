@@ -331,10 +331,12 @@ pub fn assemble(asm_source: &str, out_path: &Path, tools: &Toolchain) -> Result<
     Ok(size)
 }
 
-/// Parses the byte length of `section .text` from a NASM `-l` listing.
+/// Parses the maximum byte length across all code sections (`.text`, `.text0`..`.text3`,
+/// `text0`..`text3`) from a NASM `-l` listing.
 fn exe_code_size_from_listing(listing: &str) -> Option<usize> {
     let mut in_text = false;
-    let mut max_end: Option<usize> = None;
+    let mut cur_max: Option<usize> = None;
+    let mut overall_max: Option<usize> = None;
     for line in listing.lines() {
         let mut it = line.split_whitespace();
         let Some(first) = it.next() else { continue };
@@ -343,7 +345,11 @@ fn exe_code_size_from_listing(listing: &str) -> Option<usize> {
         }
         let Some(second) = it.next() else { continue };
         if second == "section" {
-            in_text = it.next() == Some(".text");
+            if let Some(m) = cur_max.take() {
+                overall_max = Some(overall_max.map_or(m, |o| o.max(m)));
+            }
+            let name = it.next().unwrap_or("");
+            in_text = name == ".text" || name.starts_with(".text") || name.starts_with("text");
             continue;
         }
         if !in_text || second.len() != 8 {
@@ -367,9 +373,12 @@ fn exe_code_size_from_listing(listing: &str) -> Option<usize> {
             }
         };
         let end = addr + len;
-        max_end = Some(max_end.map_or(end, |m| m.max(end)));
+        cur_max = Some(cur_max.map_or(end, |m| m.max(end)));
     }
-    max_end
+    if let Some(m) = cur_max {
+        overall_max = Some(overall_max.map_or(m, |o| o.max(m)));
+    }
+    overall_max
 }
 
 /// Builds a single `#![no_std]` source file with `rustc` and returns the module.

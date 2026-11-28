@@ -173,11 +173,14 @@ fn run(args: Args) -> Result<(), BoxError> {
                     eprintln!("wasm86: {} -> {} ({size} bytes, DOS MZ .EXE)", input.display(), out.display(),)
                 }
                 OutputFormat::Elks => {
-                    eprintln!(
-                        "wasm86: {} -> {} ({size} bytes, ELKS Linux-8086 a.out)",
-                        input.display(),
-                        out.display(),
-                    )
+                    let kind = if asm.contains("OS/2 NE") {
+                        "ELKS Linux-8086 NE multi-segment"
+                    } else if asm.contains("Medium a.out") {
+                        "ELKS Linux-8086 medium a.out"
+                    } else {
+                        "ELKS Linux-8086 a.out"
+                    };
+                    eprintln!("wasm86: {} -> {} ({size} bytes, {kind})", input.display(), out.display())
                 }
             }
         }

@@ -508,6 +508,70 @@ pub extern "C" fn _start() { core::hint::black_box(unsafe { dos_version() }); }
     assert!(matches!(&err, Error::Translate(m) if m.contains("dos_version")), "{err}");
 }
 
+#[test]
+fn elks_multiseg_upgrades_to_medium_aout_and_ne() {
+    let tools = Toolchain::detect();
+    let dir = out_dir("elks_multiseg");
+    let build_n = |tag: &str, count: u64| -> Vec<u8> {
+        let mut src = String::from(
+            "#![no_std]\n#![no_main]\n#[link(wasm_import_module = \"wasm86\")]\nextern \"C\" { fn exit(code: i32) -> !; }\n#[panic_handler]\nfn p(_: &core::panic::PanicInfo) -> ! { unsafe { exit(255) } }\n",
+        );
+        for i in 0..count {
+            src.push_str(&format!(
+                "#[inline(never)]\nfn mix_{i}(mut a: u64, b: u64) -> u64 {{\n\
+                 \tfor k in 0..8u64 {{\n\
+                 \t\ta = a.wrapping_mul(0x0100_0000_01B3u64.wrapping_add({i} + k));\n\
+                 \t\ta ^= (b.rotate_left((k as u32 + {i} as u32) & 31)) / ((a & 0xFF) | 3);\n\
+                 \t\ta = a.wrapping_add(b ^ (a >> 7));\n\
+                 \t}}\n\
+                 \ta\n}}\n"
+            ));
+        }
+        src.push_str(
+            "#[no_mangle]\npub extern \"C\" fn _start() {\n\tlet mut x = core::hint::black_box(0x1234_5678_9ABC_DEF0u64);\n\tlet y = core::hint::black_box(0xFEDC_BA98_7654_3210u64);\n",
+        );
+        for i in 0..count {
+            src.push_str(&format!("\tx = mix_{i}(x, y);\n"));
+        }
+        src.push_str("\tunsafe { exit((x & 0x7F) as i32) }\n}\n");
+
+        let rs = dir.join(format!("{tag}.rs"));
+        std::fs::write(&rs, &src).unwrap();
+        let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools).unwrap();
+        let mut opt = Options::default();
+        opt.format = OutputFormat::Elks;
+        let asm = wasm86::translate(&wasm, &opt).unwrap();
+        let out = dir.join(tag);
+        let size = wasm86::assemble(&asm, &out, &tools).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(bytes.len(), size);
+        bytes
+    };
+
+    // ~80 KB code -> 64-byte ELKS medium-model Minix a.out (2 code segments, zero relocs)
+    let med = build_n("elks_medium", 65);
+    assert!(med.len() > 65_536, "expected >64 KB medium a.out, got {} B", med.len());
+    let magic = u32::from_le_bytes([med[0], med[1], med[2], med[3]]);
+    assert_eq!(magic, 0x0430_0301, "expected medium a.out magic");
+    assert_eq!(med[4], 64, "expected 64-byte EXEC_FARTEXT_HDR_SIZE");
+    let tseg = u32::from_le_bytes([med[8], med[9], med[10], med[11]]) as usize;
+    let dseg = u32::from_le_bytes([med[12], med[13], med[14], med[15]]) as usize;
+    let ftseg = u32::from_le_bytes([med[48], med[49], med[50], med[51]]) as usize;
+    assert!(tseg > 0 && tseg <= wasm86::MAX_EXE_CODE_SIZE && tseg % 16 == 0, "tseg={tseg}");
+    assert!(ftseg > 0 && ftseg <= wasm86::MAX_EXE_CODE_SIZE, "ftseg={ftseg}");
+    assert_eq!(64 + tseg + ftseg + dseg, med.len());
+
+    // ~145 KB code -> ELKS OS/2 NE multi-segment executable (3+ code segments + 1 data segment)
+    let ne = build_n("elks_ne", 125);
+    assert!(ne.len() > 131_072, "expected >128 KB NE binary, got {} B", ne.len());
+    assert_eq!(&ne[0..2], b"MZ");
+    let ext = u32::from_le_bytes([ne[0x3C], ne[0x3D], ne[0x3E], ne[0x3F]]) as usize;
+    assert_eq!(&ne[ext..ext + 2], b"NE");
+    assert_eq!(ne[ext + 0x36], 1, "expected NETARGET_OS2");
+    let nseg = u16::from_le_bytes([ne[ext + 0x1C], ne[ext + 0x1D]]) as usize;
+    assert!((4..=5).contains(&nseg), "expected 4..=5 NE segments, got {nseg}");
+}
+
 /// Runs the selftest example under Unicorn and compares every hash with the
 /// same checks computed natively.
 #[test]

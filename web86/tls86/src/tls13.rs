@@ -182,6 +182,7 @@ impl<S: ByteStream> Tls13Client<S> {
     }
 
     /// Performs the TLS 1.3 handshake in place without moving `Self` on the stack.
+    #[inline(never)]
     pub fn handshake_in_place(
         &mut self,
         server_name: &str,
@@ -281,6 +282,7 @@ impl<S: ByteStream> Tls13Client<S> {
     }
 
     /// Sends application data, splitting into encrypted TLS 1.3 records of at most 1024 B plaintext.
+    #[inline(never)]
     pub fn write_all(&mut self, mut data: &[u8]) -> Result<(), TlsError> {
         while !data.is_empty() {
             let chunk_len = data.len().min(MAX_WRITE_PLAINTEXT);
@@ -301,6 +303,7 @@ impl<S: ByteStream> Tls13Client<S> {
     /// Streams large records through the internal <= 1024 B buffer, verifies Poly1305 at the end
     /// of every record, skips post-handshake `NewSessionTicket` records, and returns `Ok(0)` on
     /// `close_notify`.
+    #[inline(never)]
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, TlsError> {
         if self.eof || out.is_empty() {
             return Ok(0);
@@ -401,6 +404,7 @@ impl<S: ByteStream> Tls13Client<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn send_client_hello(
         &mut self,
         server_name: &[u8],
@@ -512,6 +516,7 @@ impl<S: ByteStream> Tls13Client<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn recv_server_hello(
         &mut self,
         expected_session_id: &[u8; 32],
@@ -659,6 +664,7 @@ impl<S: ByteStream> Tls13Client<S> {
         server_pub.ok_or(TlsError::UnsupportedGroup)
     }
 
+    #[inline(never)]
     fn recv_encrypted_handshake(
         &mut self,
         s_hs_secret: &[u8; 32],
@@ -739,6 +745,7 @@ impl<S: ByteStream> Tls13Client<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn parse_certificate_msg(
         &mut self,
         body_len: usize,
@@ -936,6 +943,7 @@ impl<S: ByteStream> Tls13Client<S> {
         }
     }
 
+    #[inline(never)]
     fn open_next_app_record(&mut self) -> Result<(), TlsError> {
         let mut hdr = [0u8; 5];
         read_exact(&mut self.stream, &mut hdr)?;
@@ -1042,6 +1050,7 @@ impl<S: ByteStream> Tls13Client<S> {
         self.mode = RecordMode::Streaming;
     }
 
+    #[inline(never)]
     fn stream_record_into(
         &mut self,
         out: &mut [u8],
