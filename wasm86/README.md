@@ -1,6 +1,6 @@
 # wasm86
 
-Compile `#![no_std]` Rust to pure Intel 8086 executables for **MS-DOS / PC-DOS** (`.COM` and multi-segment MZ `.EXE`) and **ELKS Linux-8086** (separate I&D Minix `a.out`).
+Compile `#![no_std]` Rust to pure Intel 8086 executables for **MS-DOS / PC-DOS** (`.COM` and multi-segment MZ `.EXE` up to 512 KB code) and **ELKS Linux-8086** (separate I&D Minix `a.out`, medium-model `a.out` up to 128 KB, and multi-segment OS/2 `NE` up to 256 KB).
 
 `rustc` builds your program for `wasm32v1-none`, `wasm86` translates the
 WebAssembly into pure 8086 assembly, and NASM assembles a native binary that
@@ -140,8 +140,8 @@ under [Unicorn](https://www.unicorn-engine.org/) off-hardware.
 | | |
 |---|---|
 | CPU | 8086/8088 instructions only; no FPU |
-| Program image | 65,024 bytes as `.COM`; up to 64 KB code + 64 KB initialized data + dedicated stack as DOS MZ `.EXE` or ELKS Linux-8086 separate I&D `a.out` |
-| Linear memory | One 64 KB WebAssembly page: statics, heap, and a 16 KB Rust stack (configurable) |
+| Program image | `65,024 B` as `.COM`; up to **512 KB** code (`2..=8` segments) + 64 KB data + stack as DOS MZ `.EXE`; up to **64 KB** (`a.out`), **128 KB** (medium `a.out`), or **256 KB** (`OS/2 NE`, 3–4 code segs) on ELKS Linux-8086 |
+| Linear memory | One 64 KB WebAssembly page (statics, heap, configurable Rust stack) plus far conventional RAM (`far::*` on DOS, `SYS_fmemalloc` on ELKS) for large buffers & model weights |
 | RAM needed | The image size plus 72 KB of free conventional memory |
 | Floating point | Rejected at compile time; use `wasm86_sdk::fixed::Fix16` |
 | `std` | Not available |
@@ -183,7 +183,7 @@ make examples          # target/dos/*.com
 ```sh
 make test              # unit and end-to-end tests (needs nasm and the wasm32v1-none target)
 make selftest          # run the selftest example under Unicorn (pip install unicorn)
-make emulated          # run all Unicorn emulation tests (.COM, .EXE, Q4_0, GPT, train86)
+make emulated          # run all 10 Unicorn emulation tests (.COM, .EXE, multi-seg .EXE, ELKS/wasm86 run, asm crypto, Q4_0, GPT, train86)
 make lint              # rustfmt, clippy and rustdoc with warnings denied
 ```
 
