@@ -11,7 +11,7 @@ Built with [`wasm86 --format elks`](../wasm86/README.md) and [`web86/tls86`](../
 - **Packet Cipher:** Exact OpenSSH `chacha20-poly1305@openssh.com` AEAD (`K_2` length encryption + `K_1` Poly1305 MAC & payload encryption).
 - **Authentication:** `password` (`--password`, `SSH86_PASS`, or hidden terminal prompt) and `ssh-ed25519` `publickey` (`-i <64-hex-seed|file>`).
 - **Channels:** Non-interactive `exec` (streaming stdout/stderr + exact remote `exit-status`) and interactive `pty-req("vt100", cols, rows)` + `shell` with raw `termios` save/restore.
-- **Footprint:** `172,746 B` (`169 KB`) ELKS OS/2 `NE` binary (3 code segs + 1 data seg), `248,080 B` (`242 KB`) peak ELKS RAM.
+- **Footprint & Speed:** `176,762 B` (`173 KB`) ELKS OS/2 `NE` binary (3 code segs + 1 data seg), `252,096 B` (`246 KB`) peak ELKS RAM. Uses dedicated RFC 8032 `ed_double`, cached-point additions, Shamir's simultaneous double-scalar multiplication, constant-time 2-bit fixed-window `scalarbase`, and `sign_with_pubkey` (`122.5M` 8086 insns password auth, `209.4M` insns Ed25519 pubkey auth — **1.73×–2.03× faster**).
 
 ```sh
 # Build & verify live on emulated 16-bit 8086 against an OpenSSL SSH-2 server (5/5 tests)
@@ -48,4 +48,20 @@ chat86 --host 10.0.2.2 --port 11434 --path /v1/chat/completions --http --model l
 ```sh
 make elks-gpt
 wasm86/tools/elks-emu.py --stats build/elks/gpt -- -n 16 -t 7 -s 42
+```
+
+## 4. Networked MCGA Telemetry Dashboard (`/bin/dash86`)
+
+[`wasm86/examples/elks_dash`](../wasm86/examples/elks_dash/) combines ELKS BSD TCP sockets (`wasm86_sdk::elks::TcpStream`) with direct IBM MCGA Mode `13h` (`320×200×256` via `wasm86_sdk::gfx::Mcga13h`) in a single `33.5 KB` ELKS `a.out` binary (`109 KB` peak RAM, `1.68M` 8086 insns per full render):
+
+- Fetches plain `key=value` telemetry over `GET /metrics HTTP/1.0` (pair with [`scripts/dash86_server.py`](../scripts/dash86_server.py) on macOS/Linux) and renders color-coded CPU/MEM/NET/TMP gauges, an analog circular CPU dial, and a 24-sample history sparkline.
+- Supports `--once` (headless MCGA framebuffer snapshot), `--demo` (offline built-in sample data), and interactive `[R]` refresh / `[Q]` clean restore to BIOS Mode `03h` text mode + `termios`.
+
+```sh
+# Build & verify live on emulated 16-bit 8086 (exports 320x200 PNG via elks-emu.py)
+make elks-dash test-elks-dash
+
+# Serve live host telemetry to a real PS/2 Model 25 over serial-nat
+python3 scripts/dash86_server.py --port 8080
+# On ELKS: dash86 10.0.2.2 8080
 ```

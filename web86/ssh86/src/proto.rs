@@ -10,7 +10,9 @@
 //!   stdout/stderr streaming, and remote `exit-status` capture)
 
 use tls86::chacha::{chacha20_block, chacha20_xor_at, ct_eq, Poly1305};
-use tls86::ed25519::{public_key_from_seed, sign as ed25519_sign, verify as ed25519_verify};
+use tls86::ed25519::{
+    public_key_from_seed, sign_with_pubkey as ed25519_sign_with_pubkey, verify as ed25519_verify,
+};
 use tls86::sha256::{sha256, Sha256};
 use tls86::x25519::{x25519, x25519_base};
 
@@ -746,7 +748,7 @@ impl SshClient {
                     w.write_string(&pk_blob[..pk_blob_len])?;
                     w.pos
                 };
-                let sig = ed25519_sign(seed, &sign_buf[..sign_len]);
+                let sig = ed25519_sign_with_pubkey(seed, &pubkey, &sign_buf[..sign_len]);
                 let mut sig_blob = [0u8; 83];
                 let sig_blob_len = encode_ed25519_sig_blob(&sig, &mut sig_blob);
 
@@ -1652,7 +1654,7 @@ mod tests {
                         let hash = h.finalize();
                         self.session_id = hash;
 
-                        let sig = ed25519_sign(&self.host_seed, &hash);
+                        let sig = ed25519_sign_with_pubkey(&self.host_seed, &host_pk, &hash);
                         let mut sig_blob = [0u8; 83];
                         let siglen = encode_ed25519_sig_blob(&sig, &mut sig_blob);
 

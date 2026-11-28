@@ -35,14 +35,14 @@ You need Rust 1.84 or later and [NASM](https://www.nasm.us/).
 
    ```sh
    rustup target add wasm32v1-none
-   cargo install --path wasm86/compiler    # from a checkout of this repository
+   cargo install wasm86                    # or `cargo install --path wasm86/compiler` from a checkout
    ```
 
 2. Outside the checkout, create a binary crate and add the SDK:
 
    ```sh
    cargo new --bin hello && cd hello
-   cargo add wasm86-sdk --path /path/to/checkout/wasm86/sdk
+   cargo add wasm86-sdk
    ```
 
 3. Replace `src/main.rs` with the program above. Optionally, add a release
@@ -171,6 +171,7 @@ about 0.5 frames per second on an 8 MHz 8086.
 | `mandel` | Interactive progressive MCGA Mode `13h` Mandelbrot & Julia fractal explorer in `Fix16` with 4 color palettes, 70 Hz palette cycling, zoom/pan, and bookmarks |
 | `elks_hello` | Native ELKS Linux-8086 (`--format elks`) demo exercising `argc`/`argv`/`getenv`, POSIX file I/O, `fmemalloc` far RAM, `gettimeofday`, and BSD TCP sockets |
 | `elks_gpt` | Native ELKS Linux-8086 (`/bin/gpt`) port of the Q4_0/Q8_0 BPE-256 Mini-GPT Transformer using hardware-accelerated 8086 LUT matmul kernels (`far::q4_matmul`/`q8_matmul`) and ELKS `fmemalloc` |
+| `elks_dash` | Live networked ELKS Linux-8086 (`/bin/dash86`) IBM MCGA Mode `13h` (`320×200×256`) telemetry dashboard combining `wasm86_sdk::elks::TcpStream` with `wasm86_sdk::gfx::Mcga13h` |
 | `gfx_demo` | MCGA Mode `13h` (320×200×256) demo exercising `wasm86_sdk::gfx` (`DrawTarget`, lines, rectangles, circles, and built-in 5×7 ASCII bitmap font) |
 | `selftest` | Hashes of integer operations, compared with a native run by the test suite |
 

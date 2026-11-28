@@ -23,7 +23,7 @@ const USAGE: &str = "\
 serial-nat: Userspace RFC 1055 SLIP & RFC 1661 PPP IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge
 
 usage:
-  serial-nat [--emulator | --port PATH] [--slip | --ppp] [--baud 38400]
+  serial-nat [--emulator | --port PATH] [--slip | --ppp | --auto] [--baud 38400]
            [--guest-ip 10.0.2.15] [--gateway-ip 10.0.2.2]
            [--forward HOST_PORT:GUEST_PORT]... [-L HOST_PORT:GUEST_PORT]...
            [--dns 8.8.8.8] [--mtu 1024] [--tx-gap-us 1500] [--verbose]
@@ -34,6 +34,7 @@ options:
   --port PATH                   serial device path (default: $SERIAL_NAT_PORT or $PS2_PORT)
   --slip                        use RFC 1055 SLIP framing (default; ELKS ktcp)
   --ppp                         use RFC 1661/1662/1332 PPP framing (DOS, Win3.1/95, Mac, Amiga, Unix)
+  --auto                        auto-detect SLIP (0xC0) vs PPP (0x7E) on first incoming frame
   --baud N                      serial baud rate (default: 38400; 9600/19200/38400/57600/115200)
   --guest-ip A.B.C.D            guest IPv4 address (default: 10.0.2.15; assigned via IPCP in --ppp)
   --gateway-ip A.B.C.D          virtual gateway IPv4 address (default: 10.0.2.2)
@@ -44,6 +45,7 @@ options:
   --tx-gap-us N                 inter-byte TX pacing in microseconds for non-FIFO 8250 UARTs
                                 (default: 1500; set 0 for 16550A FIFO UARTs)
   --verbose, -v                 log packets, PPP LCP/IPCP state, and TCP/UDP/ICMP events to stderr
+  --version, -V                 print version and exit
   --help, -h                    show this help
 
 environment:
@@ -172,6 +174,9 @@ fn parse_args(args: Vec<String>) -> CliOptions {
         if arg == "--help" || arg == "-h" {
             print!("{USAGE}");
             exit(0);
+        } else if arg == "--version" || arg == "-V" {
+            println!("serial-nat {}", env!("CARGO_PKG_VERSION"));
+            exit(0);
         } else if arg == "--emulator" {
             emulator = true;
         } else if arg == "--emulator-pty" {
@@ -186,6 +191,8 @@ fn parse_args(args: Vec<String>) -> CliOptions {
             link_mode = LinkMode::Slip;
         } else if arg == "--ppp" {
             link_mode = LinkMode::Ppp;
+        } else if arg == "--auto" {
+            link_mode = LinkMode::Auto;
         } else if arg == "--baud" {
             let s = next_val(&mut i, "--baud");
             baud = s
@@ -259,7 +266,7 @@ fn parse_args(args: Vec<String>) -> CliOptions {
 
     let mtu = mtu_opt.unwrap_or(match link_mode {
         LinkMode::Slip => DEFAULT_SLIP_MTU,
-        LinkMode::Ppp => DEFAULT_PPP_MTU,
+        LinkMode::Ppp | LinkMode::Auto => DEFAULT_PPP_MTU,
     });
     if !(128..=2048).contains(&mtu) {
         fail(format!("--mtu must be between 128 and 2048 (got {mtu})"));
@@ -311,6 +318,7 @@ fn main() {
     let mode_label = match bridge.config().link_mode {
         LinkMode::Slip => "SLIP",
         LinkMode::Ppp => "PPP",
+        LinkMode::Auto => "AUTO (SLIP/PPP)",
     };
     eprintln!(
         "serial-nat: {mode_label} bridge ready on {} ({} baud, 8N1{})",

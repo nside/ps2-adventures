@@ -76,18 +76,22 @@ jobs:
           wasm86/target/release/wasm86 --format elks --no-mem-bounds web86/chat86 -o build/elks/chat86
           wasm86/target/release/wasm86 --format elks --no-mem-bounds web86/ssh86 -o build/elks/ssh86
           wasm86/target/release/wasm86 --format elks wasm86/examples/elks_gpt -o build/elks/gpt
+          wasm86/target/release/wasm86 --format elks wasm86/examples/elks_dash -o build/elks/dash86
       - name: Run live 16-bit 8086 Unicorn ELKS suites
         run: |
           python3 scripts/test_web86_elks.py > /tmp/web86.log 2>&1 & p1=$!
           python3 scripts/test_chat86_elks.py > /tmp/chat86.log 2>&1 & p2=$!
           python3 scripts/test_ssh86_elks.py > /tmp/ssh86.log 2>&1 & p3=$!
           python3 wasm86/tools/elks-emu.py --stats build/elks/gpt -- -n 16 -t 7 -s 42 > /tmp/gpt.log 2>&1 & p4=$!
+          python3 scripts/test_elks_dash.py > /tmp/dash86.log 2>&1 & p5=$!
           rc=0
           wait $p1 || rc=1
           wait $p2 || rc=1
           wait $p3 || rc=1
           wait $p4 || rc=1
+          wait $p5 || rc=1
           echo "=== elks_gpt ==="; cat /tmp/gpt.log
+          echo "=== elks_dash ==="; cat /tmp/dash86.log
           echo "=== web86 ==="; cat /tmp/web86.log
           echo "=== chat86 ==="; cat /tmp/chat86.log
           echo "=== ssh86 ==="; cat /tmp/ssh86.log

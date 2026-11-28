@@ -6,6 +6,7 @@ Connect any vintage computer, retro emulator, or serial embedded device (ELKS Li
 
 ## Features
 
+- **Auto-Detect Mode (`--auto`):** Passively sniffs incoming serial framing (`0xC0` → SLIP, `0x7E` → PPP) without dropping the first packet—great when switching between SLIP and PPP guests on the same serial cable.
 - **SLIP (RFC 1055):** Default framing mode (plug-and-play with ELKS `ktcp`, DOS SLIP drivers, etc.).
 - **Async PPP (`--ppp`, RFC 1661 / RFC 1662 / RFC 1332):** HDLC async framing + 16-bit CCITT FCS, full LCP negotiation (MRU, ACCM, Magic-Number, PFC, ACFC, Echo-Request/Reply, Protocol-Reject), and IPCP IPv4 + primary/secondary DNS assignment.
 - **Userspace IPv4 NAT & Port Forwarding:**

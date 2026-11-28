@@ -30,10 +30,11 @@ ELKS_WEB   := $(BUILD_DIR)/elks/web
 ELKS_SSH86 := $(BUILD_DIR)/elks/ssh86
 ELKS_CHAT86 := $(BUILD_DIR)/elks/chat86
 ELKS_GPT   := $(BUILD_DIR)/elks/gpt
+ELKS_DASH  := $(BUILD_DIR)/elks/dash86
 # Python with the `unicorn` package, for the off-hardware DOS/ELKS harness
 UNICORN_PY ?= python3
 
-.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 imgboot test-imgboot slip test-slip demos rust-demos rust-selftest web86 ssh86 chat86 elks-gpt elks-bins test-web86 test-ssh86 test-chat86 test-elks mcp test e2e emu-start emu-stop emu-status
+.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 imgboot test-imgboot slip test-slip demos rust-demos rust-selftest web86 ssh86 chat86 elks-gpt elks-dash elks-bins test-web86 test-ssh86 test-chat86 test-elks-dash test-elks mcp test e2e emu-start emu-stop emu-status
 
 all: $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) $(IMGBOOT_COM) $(UPLINK_BIN) $(SLIP_BIN) sync-hdd
 
@@ -120,11 +121,16 @@ $(ELKS_GPT): $(WASM86_BIN)
 	mkdir -p $(BUILD_DIR)/elks
 	NASM=$(NASM) $(WASM86_BIN) --format elks wasm86/examples/elks_gpt -o $@
 
+$(ELKS_DASH): $(WASM86_BIN)
+	mkdir -p $(BUILD_DIR)/elks
+	NASM=$(NASM) $(WASM86_BIN) --format elks wasm86/examples/elks_dash -o $@
+
 web86: $(ELKS_WEB)
 ssh86: $(ELKS_SSH86)
 chat86: $(ELKS_CHAT86)
 elks-gpt: $(ELKS_GPT)
-elks-bins: $(ELKS_WEB) $(ELKS_SSH86) $(ELKS_CHAT86) $(ELKS_GPT)
+elks-dash: $(ELKS_DASH)
+elks-bins: $(ELKS_WEB) $(ELKS_SSH86) $(ELKS_CHAT86) $(ELKS_GPT) $(ELKS_DASH)
 
 test-web86: $(ELKS_WEB)
 	$(UNICORN_PY) scripts/test_web86_elks.py
@@ -135,7 +141,10 @@ test-ssh86: $(ELKS_SSH86)
 test-chat86: $(ELKS_CHAT86)
 	$(UNICORN_PY) scripts/test_chat86_elks.py
 
-test-elks: elks-bins test-web86 test-ssh86 test-chat86
+test-elks-dash: $(ELKS_DASH)
+	$(UNICORN_PY) scripts/test_elks_dash.py
+
+test-elks: elks-bins test-web86 test-ssh86 test-chat86 test-elks-dash
 	$(UNICORN_PY) wasm86/tools/elks-emu.py --stats $(ELKS_GPT) -- -n 16 -t 7 -s 42
 
 # One cargo workspace builds ps2-uplink, ps2-mon and ps2-mcp together

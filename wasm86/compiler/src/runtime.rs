@@ -3609,7 +3609,16 @@ fn emit_elks_import(name: &str) -> Option<Cow<'static, str>> {
     // Pure hardware/memory-model-independent helpers shared with DOS.
     if matches!(
         name,
-        "peek_far8"
+        "video_mode"
+            | "set_cursor"
+            | "clear_text"
+            | "wait_vsync"
+            | "set_palette"
+            | "port_in8"
+            | "port_out8"
+            | "speaker_on"
+            | "speaker_off"
+            | "peek_far8"
             | "peek_far16"
             | "poke_far8"
             | "poke_far16"
@@ -3625,6 +3634,13 @@ fn emit_elks_import(name: &str) -> Option<Cow<'static, str>> {
             | "x25519_gf_mul_asm"
     ) {
         return emit_import(name, OutputFormat::Exe);
+    }
+
+    // VRAM / DAC block helpers that read `__mem_seg`: in ELKS separate I&D,
+    // `__mem_seg` lives in `DS == SS`, so rewrite `[cs:__mem_seg]` -> `[ss:__mem_seg]`.
+    if matches!(name, "set_palette_block" | "blit_vram" | "blit_x4") {
+        let dos_src = emit_import(name, OutputFormat::Exe)?;
+        return Some(Cow::Owned(dos_src.replace("[cs:__mem_seg]", "[ss:__mem_seg]")));
     }
 
     // Q4/Q8 LUT matmul kernels: identical 8086 inner loops, using ELKS `SYS_fmemalloc`

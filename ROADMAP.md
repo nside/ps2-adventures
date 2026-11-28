@@ -42,8 +42,9 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
   - Added `--no-mem-bounds`, Balanced LPT bin packing, compact 32/64-bit runtime math/comparison helpers, call-aware dead-register/flag elimination, redundant constant-load elimination, and `inc`/`dec` idioms in `peephole.rs`.
 - [x] **Off-Hardware ELKS CI Emulator (`wasm86/tools/elks-emu.py`):**
   - Built Unicorn 8086 ELKS `INT 80h` harness supporting 32 B `a.out`, 64 B medium `a.out`, and multi-segment OS/2 `NE` with pluggable VFS & `VirtualSocket`, integrated into `wasm86` tests and `.github/workflows/ci.yml`.
-- [ ] **Standalone Packaging & Releases:**
-  - Publish `wasm86`, `wasm86-sdk`, `tls86`, and `serial-nat` to `crates.io` and cut GitHub binary releases.
+- [x] **Standalone Packaging & crates.io Publishing:**
+  - Published **`wasm86`**, **`wasm86-sdk`**, **`tls86`**, and **`serial-nat`** (`v0.1.0`) to `crates.io` (`cargo install wasm86 serial-nat`).
+  - Remaining: cut GitHub binary releases with prebuilt DOS/ELKS artifacts.
 
 ---
 
@@ -51,12 +52,12 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
 
 - [x] **`web86` v2 (`Ed25519`, Persistent TOFU Pins, Gemini):**
   - Added compact RFC 8032 `Ed25519` + RFC 6234 `SHA-512` (sharing 8086 `x25519_gf_mul_asm`) in `web86/tls86/src/ed25519.rs` (all RFC 8032 §7.1 vectors verified), persistent TOFU pin store (`/root/.web86.pins` with MITM rejection), and native `gemini://` (`port 1965` over TLS 1.3 + Gemtext renderer) in `web86`.
-- [x] **Native 8086 SSH-2 Client (`ssh86`):**
-  - Built `web86/ssh86` (`/bin/ssh86`, `172,746 B` / `169 KB` OS/2 NE, `248,080 B` / `242 KB` peak RAM) speaking `curve25519-sha256` + `ssh-ed25519` + `chacha20-poly1305@openssh.com` + `kex-strict` + password & Ed25519 pubkey auth + TOFU pinning + `exec` & interactive `vt100` shell; 5/5 live 16-bit 8086 Unicorn tests passing against OpenSSL.
+- [x] **Native 8086 SSH-2 Client (`ssh86`) + Accelerated Ed25519:**
+  - Built `web86/ssh86` (`/bin/ssh86`, `176,762 B` / `173 KB` OS/2 NE, `252,096 B` / `246 KB` peak RAM) speaking `curve25519-sha256` + `ssh-ed25519` + `chacha20-poly1305@openssh.com` + `kex-strict` + password & Ed25519 pubkey auth + TOFU pinning + `exec` & interactive `vt100` shell; accelerated Ed25519 with dedicated RFC 8032 `ed_double`, cached-point additions, Shamir's simultaneous double-scalar multiplication, constant-time 2-bit fixed-window `scalarbase`, and `sign_with_pubkey` (**1.73×–2.03× faster on 8086**: password `211.8M → 122.5M` insns, Ed25519 pubkey `425.1M → 209.4M` insns); 5/5 live 16-bit 8086 Unicorn tests passing against OpenSSL.
 - [x] **Native 8086 HTTPS AI Terminal (`chat86`) & ELKS Port of Mini-GPT (`/bin/gpt`):**
-  - Built `web86/chat86` (`/bin/chat86`, `151,110 B` / `148 KB` OS/2 NE, `226,448 B` / `221 KB` peak RAM) streaming OpenAI-compatible SSE over live TLS 1.3 + multi-turn REPL, and `wasm86/examples/elks_gpt` (`/bin/gpt`, `50,948 B` / `50 KB` `a.out`, `160,240 B` / `156 KB` peak RAM) with ELKS hardware LUT Q4/Q8 matmul kernels; both verified live on emulated 16-bit 8086.
-- [ ] **Networked MCGA Apps:**
-  - Combine MCGA Mode `13h` graphics with ELKS BSD TCP sockets (multiplayer game or live graphical telemetry dashboard).
+  - Built `web86/chat86` (`/bin/chat86`, `151,110 B` / `148 KB` OS/2 NE, `226,448 B` / `221 KB` peak RAM) streaming OpenAI-compatible SSE over live TLS 1.3 + multi-turn REPL, and `wasm86/examples/elks_gpt` (`/bin/gpt`, `50,950 B` / `50 KB` `a.out`, `160,240 B` / `156 KB` peak RAM) with ELKS hardware LUT Q4/Q8 matmul kernels; both verified live on emulated 16-bit 8086.
+- [x] **Networked MCGA Apps (`elks_dash` `/bin/dash86`):**
+  - Enabled direct MCGA/VGA BIOS & VRAM imports on ELKS in `wasm86` + `elks-emu.py --vram-png`, and built `wasm86/examples/elks_dash` (`33,488 B` `a.out`, `108,992 B` peak RAM) + `scripts/dash86_server.py`: fetches live HTTP `/metrics` over ELKS BSD TCP and renders a 320×200×256 MCGA telemetry dashboard (color gauges, analog CPU dial, 24-sample sparkline) in `1.68M` 8086 insns; 2/2 live Unicorn tests passing.
 
 ---
 

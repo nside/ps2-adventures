@@ -20,10 +20,13 @@ import os
 import struct
 import sys
 import time
+import zlib
 from typing import Callable, Dict, List, Optional, Tuple
 
-from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_INTR, UC_MODE_16, Uc, UcError
+from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_INSN, UC_HOOK_INTR, UC_MODE_16, Uc, UcError
 from unicorn.x86_const import (
+    UC_X86_INS_IN,
+    UC_X86_INS_OUT,
     UC_X86_REG_AX,
     UC_X86_REG_BX,
     UC_X86_REG_CS,
@@ -170,6 +173,26 @@ class ElksEmulator:
         self.entry_addr = 0
         self.loaded_format = ""
         self.loaded_segments: List[Tuple[str, int, int]] = []
+
+        # IBM MCGA / VGA hardware state (0xA0000 VRAM + 256-color DAC + 0x3DA status)
+        self.video_mode = 0x03
+        self.palette: List[Tuple[int, int, int]] = self._default_vga_palette()
+        self._dac_idx = 0
+        self._dac_rgb: List[int] = []
+        self._vblank_toggle = 0
+
+    @staticmethod
+    def _default_vga_palette() -> List[Tuple[int, int, int]]:
+        pal: List[Tuple[int, int, int]] = [
+            (0x00, 0x00, 0x00), (0x00, 0x00, 0xAA), (0x00, 0xAA, 0x00), (0x00, 0xAA, 0xAA),
+            (0xAA, 0x00, 0x00), (0xAA, 0x00, 0xAA), (0xAA, 0x55, 0x00), (0xAA, 0xAA, 0xAA),
+            (0x55, 0x55, 0x55), (0x55, 0x55, 0xFF), (0x55, 0xFF, 0x55), (0x55, 0xFF, 0xFF),
+            (0xFF, 0x55, 0x55), (0xFF, 0x55, 0xFF), (0xFF, 0xFF, 0x55), (0xFF, 0xFF, 0xFF),
+        ]
+        for i in range(16, 256):
+            g = ((i - 16) * 255) // 239
+            pal.append((g, g, g))
+        return pal
 
     def _track_ram(self) -> None:
         used = self.mm.used_bytes()
@@ -370,6 +393,16 @@ class ElksEmulator:
         return out.decode("latin-1")
 
     def _hook_intr(self, uc: Uc, intno: int, _user) -> None:
+        if intno == 0x10:
+            ax = self._r(UC_X86_REG_AX)
+            ah = (ax >> 8) & 0xFF
+            al = ax & 0xFF
+            if ah == 0x00:
+                self.video_mode = al
+                if al in (0x13, 0x11):
+                    uc.mem_write(0xA0000, b"\x00" * 65536)
+            return
+
         if intno != 0x80:
             self.stderr_buf.extend(f"[elks-emu: unexpected INT 0x{intno:02x}]\n".encode())
             self.exit_code = 254
@@ -611,11 +644,56 @@ class ElksEmulator:
         self.stderr_buf.extend(f"[elks-emu: unhandled syscall {nr}]\n".encode())
         self._ret_ax(-EINVAL)
 
+    def _hook_in(self, _uc: Uc, port: int, _size: int, _user) -> int:
+        if port == 0x3DA:
+            self._vblank_toggle ^= 1
+            return 0x08 if self._vblank_toggle else 0x00
+        return 0
+
+    def _hook_out(self, _uc: Uc, port: int, _size: int, value: int, _user) -> None:
+        if port == 0x3C8:
+            self._dac_idx = value & 0xFF
+            self._dac_rgb.clear()
+        elif port == 0x3C9:
+            self._dac_rgb.append(value & 0x3F)
+            if len(self._dac_rgb) == 3:
+                r, g, b = self._dac_rgb
+                self.palette[self._dac_idx & 0xFF] = (
+                    (r << 2) | (r >> 4),
+                    (g << 2) | (g >> 4),
+                    (b << 2) | (b >> 4),
+                )
+                self._dac_idx = (self._dac_idx + 1) & 0xFF
+                self._dac_rgb.clear()
+
+    def save_vram_png(self, path: str) -> None:
+        """Dumps MCGA Mode 13h VRAM (`0xA0000`, 320x200) through the active DAC palette to a PNG."""
+        vram = self.uc.mem_read(0xA0000, 320 * 200)
+        pal = self.palette
+        rows = b"".join(
+            b"\x00" + b"".join(bytes(pal[px]) for px in vram[y * 320 : (y + 1) * 320])
+            for y in range(200)
+        )
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 200, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows))
+            + chunk(b"IEND", b"")
+        )
+        with open(path, "wb") as f:
+            f.write(png)
+
     def _hook_code(self, _uc: Uc, _addr: int, _size: int, _user) -> None:
         self.insn_count += 1
 
     def run(self, max_insns: int = 500_000_000) -> int:
         self.uc.hook_add(UC_HOOK_INTR, self._hook_intr)
+        self.uc.hook_add(UC_HOOK_INSN, self._hook_in, None, 1, 0, UC_X86_INS_IN)
+        self.uc.hook_add(UC_HOOK_INSN, self._hook_out, None, 1, 0, UC_X86_INS_OUT)
         if self.count_insns:
             self.uc.hook_add(UC_HOOK_CODE, self._hook_code)
         try:
@@ -642,6 +720,7 @@ def main() -> int:
     ap.add_argument("--vfs", action="append", default=[], help="GUEST_PATH=HOST_PATH file mappings")
     ap.add_argument("--trace", action="store_true", help="Trace INT 80h syscalls to stderr")
     ap.add_argument("--stats", action="store_true", help="Print format, RAM, and instruction stats to stderr")
+    ap.add_argument("--vram-png", default="", help="Dump 320x200 MCGA VRAM (0xA0000) to PNG on exit")
     ns = ap.parse_args()
 
     env = {"LOCALIP": "10.0.2.15", "GATEWAY": "10.0.2.2", "DNSIP": "10.0.2.2"}
@@ -670,6 +749,8 @@ def main() -> int:
         sys.stdout.buffer.flush()
     if emu.stderr_buf:
         sys.stderr.buffer.write(emu.stderr_buf)
+    if ns.vram_png:
+        emu.save_vram_png(ns.vram_png)
     if ns.stats:
         segs = ", ".join(f"{n}@{b:#x}({s}B)" for n, b, s in emu.loaded_segments)
         print(

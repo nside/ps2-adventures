@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elks_dash"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
 name = "elks_gpt"
 version = "0.1.0"
 dependencies = [

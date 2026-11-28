@@ -20,7 +20,7 @@ name = "ssh86"
 path = "src/main.rs"
 
 [package.metadata.wasm86]
-stack-size = 12288
+stack-size = 16384
 
 [dependencies]
 tls86 = { path = "../tls86", features = ["asm-crypto"] }

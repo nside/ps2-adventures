@@ -3,7 +3,7 @@
 //! acceleration when `asm-crypto` is enabled) with [`crate::x25519`].
 
 use crate::x25519::{
-    gf_add, gf_mul, gf_sub, inv25519, pack25519, sel25519, unpack25519, Gf, GF_ONE, GF_ZERO,
+    gf_add, gf_mul, gf_sub, inv25519, pack25519, unpack25519, Gf, GF_ONE, GF_ZERO,
 };
 
 // ============================================================================
@@ -327,39 +327,128 @@ fn pow2523(o: &mut Gf, i: &Gf) {
     *o = c;
 }
 
-#[inline(never)]
-fn cswap_point(p: &mut ExtPoint, q: &mut ExtPoint, b: i64) {
-    for i in 0..4 {
-        sel25519(&mut p[i], &mut q[i], b);
+#[derive(Clone, Copy)]
+struct CachedPoint {
+    ymx: Gf,
+    ypx: Gf,
+    z2: Gf,
+    t2d: Gf,
+    is_affine: bool,
+}
+
+impl CachedPoint {
+    #[inline(never)]
+    fn identity() -> Self {
+        let mut z2 = GF_ZERO;
+        z2[0] = 2;
+        Self {
+            ymx: GF_ONE,
+            ypx: GF_ONE,
+            z2,
+            t2d: GF_ZERO,
+            is_affine: false,
+        }
+    }
+
+    #[inline(never)]
+    fn from_ext(p: &ExtPoint, is_affine: bool) -> Self {
+        let mut ymx = GF_ZERO;
+        let mut ypx = GF_ZERO;
+        let mut z2 = GF_ZERO;
+        let mut t2d = GF_ZERO;
+        gf_sub(&mut ymx, &p[1], &p[0]);
+        gf_add(&mut ypx, &p[1], &p[0]);
+        gf_add(&mut z2, &p[2], &p[2]);
+        gf_mul(&mut t2d, &p[3], &ED_D2);
+        Self {
+            ymx,
+            ypx,
+            z2,
+            t2d,
+            is_affine,
+        }
     }
 }
 
-/// Complete unified twisted Edwards addition `p = p + q` (also valid for `p == q`).
 #[inline(never)]
-fn ed_add(p: &mut ExtPoint, q: &ExtPoint) {
+fn cmov_gf(dst: &mut Gf, src: &Gf, cond: i64) {
+    let mask = 0i64.wrapping_sub(cond);
+    for i in 0..16 {
+        dst[i] ^= mask & (dst[i] ^ src[i]);
+    }
+}
+
+#[inline(never)]
+fn ct_select_cached(out: &mut CachedPoint, tbl: &[CachedPoint; 4], idx: usize) {
+    *out = tbl[0];
+    for (k, entry) in tbl.iter().enumerate().skip(1) {
+        let cond = i64::from(k == idx);
+        cmov_gf(&mut out.ymx, &entry.ymx, cond);
+        cmov_gf(&mut out.ypx, &entry.ypx, cond);
+        cmov_gf(&mut out.z2, &entry.z2, cond);
+        cmov_gf(&mut out.t2d, &entry.t2d, cond);
+    }
+}
+
+/// Dedicated RFC 8032 §5.1.4 twisted Edwards point doubling (`a = -1`).
+/// Only reads `(X, Y, Z)` and skips computing `T` when `need_t` is `false` (7 muls vs 9 in `ed_add`).
+#[inline(never)]
+fn ed_double(p: &mut ExtPoint, need_t: bool) {
+    let mut a = GF_ZERO;
+    let mut b = GF_ZERO;
+    let mut c = GF_ZERO;
+    let mut e = GF_ZERO;
+    let mut f = GF_ZERO;
+    let mut g = GF_ZERO;
+    let mut h = GF_ZERO;
+    let mut t = GF_ZERO;
+
+    gf_mul(&mut a, &p[0], &p[0]); // A = X1^2
+    gf_mul(&mut b, &p[1], &p[1]); // B = Y1^2
+    gf_mul(&mut t, &p[2], &p[2]); // Z1^2
+    gf_add(&mut c, &t, &t); // C = 2 * Z1^2
+    gf_add(&mut h, &a, &b); // H = X1^2 + Y1^2
+
+    gf_add(&mut t, &p[0], &p[1]); // X1 + Y1
+    gf_mul(&mut f, &t, &t); // (X1 + Y1)^2
+    gf_sub(&mut e, &f, &h); // E = 2 * X1 * Y1
+    gf_sub(&mut g, &b, &a); // G = Y1^2 - X1^2
+    gf_sub(&mut f, &c, &g); // F = 2 * Z1^2 - (Y1^2 - X1^2)
+
+    gf_mul(&mut p[0], &e, &f); // X3 = E * F
+    gf_mul(&mut p[1], &g, &h); // Y3 = G * H
+    gf_mul(&mut p[2], &f, &g); // Z3 = F * G
+    if need_t {
+        gf_mul(&mut p[3], &e, &h); // T3 = E * H
+    }
+}
+
+/// Unified twisted Edwards addition `p = p + q` using a precomputed `CachedPoint`.
+/// Takes 6 `gf_mul`s when `q.is_affine && !need_t` (7 when projective, 8 with `need_t`).
+#[inline(never)]
+fn ed_add_cached(p: &mut ExtPoint, q: &CachedPoint, need_t: bool) {
     let mut a = GF_ZERO;
     let mut b = GF_ZERO;
     let mut c = GF_ZERO;
     let mut d = GF_ZERO;
-    let mut t = GF_ZERO;
     let mut e = GF_ZERO;
     let mut f = GF_ZERO;
     let mut g = GF_ZERO;
     let mut h = GF_ZERO;
 
     gf_sub(&mut a, &p[1], &p[0]);
-    gf_sub(&mut t, &q[1], &q[0]);
-    gf_mul(&mut b, &a, &t); // A = (Y1-X1)(Y2-X2) stored in b
+    gf_mul(&mut b, &a, &q.ymx); // A = (Y1-X1)(Y2-X2) in b
 
     gf_add(&mut c, &p[0], &p[1]);
-    gf_add(&mut t, &q[0], &q[1]);
-    gf_mul(&mut d, &c, &t); // B = (Y1+X1)(Y2+X2) stored in d
+    gf_mul(&mut d, &c, &q.ypx); // B = (Y1+X1)(Y2+X2) in d
 
-    gf_mul(&mut t, &p[3], &q[3]);
-    gf_mul(&mut e, &t, &ED_D2); // C = 2*d*T1*T2 stored in e
+    gf_mul(&mut e, &p[3], &q.t2d); // C = 2*d*T1*T2 in e
 
-    gf_mul(&mut t, &p[2], &q[2]);
-    gf_add(&mut f, &t, &t); // D = 2*Z1*Z2 stored in f
+    if q.is_affine {
+        gf_add(&mut f, &p[2], &p[2]); // D = 2*Z1 (Z2 == 1) in f
+    } else {
+        gf_mul(&mut f, &p[2], &q.z2); // D = 2*Z1*Z2 in f
+    }
 
     gf_sub(&mut g, &d, &b); // E = B - A
     gf_sub(&mut h, &f, &e); // F = D - C
@@ -369,29 +458,41 @@ fn ed_add(p: &mut ExtPoint, q: &ExtPoint) {
     gf_mul(&mut p[0], &g, &h); // X3 = E * F
     gf_mul(&mut p[1], &a, &c); // Y3 = G * H
     gf_mul(&mut p[2], &h, &a); // Z3 = F * G
-    gf_mul(&mut p[3], &g, &c); // T3 = E * H
-}
-
-#[inline(never)]
-fn scalarmult(p: &mut ExtPoint, q: &ExtPoint, s: &[u8; 32]) {
-    let mut r = [GF_ZERO, GF_ONE, GF_ONE, GF_ZERO];
-    let mut q_acc = *q;
-    for i in (0..=255).rev() {
-        let b = ((s[i >> 3] >> (i & 7)) & 1) as i64;
-        cswap_point(&mut r, &mut q_acc, b);
-        ed_add(&mut q_acc, &r);
-        let r_copy = r;
-        ed_add(&mut r, &r_copy);
-        cswap_point(&mut r, &mut q_acc, b);
+    if need_t {
+        gf_mul(&mut p[3], &g, &c); // T3 = E * H
     }
-    *p = r;
 }
 
+/// Constant-time 2-bit fixed-window basepoint multiplication `p = s * B`.
+/// Compact stack footprint (~2.5 KB) with 128 windows of `(2*double + add)`.
 #[inline(never)]
 fn scalarbase(p: &mut ExtPoint, s: &[u8; 32]) {
-    let mut q = [ED_BX, ED_BY, GF_ONE, GF_ZERO];
-    gf_mul(&mut q[3], &ED_BX, &ED_BY);
-    scalarmult(p, &q, s);
+    let mut b_ext = [ED_BX, ED_BY, GF_ONE, GF_ZERO];
+    gf_mul(&mut b_ext[3], &ED_BX, &ED_BY);
+    let b_affine = CachedPoint::from_ext(&b_ext, true);
+
+    // Precompute [0*B, 1*B, 2*B, 3*B] with uniform `is_affine = false` for constant-time selection.
+    let mut tbl = [CachedPoint::identity(); 4];
+    tbl[1] = CachedPoint::from_ext(&b_ext, false);
+    let mut acc = b_ext;
+    for slot in &mut tbl[2..4] {
+        ed_add_cached(&mut acc, &b_affine, true);
+        *slot = CachedPoint::from_ext(&acc, false);
+    }
+
+    let mut r = [GF_ZERO, GF_ONE, GF_ONE, GF_ZERO];
+    let mut q = CachedPoint::identity();
+    for w in (0..128).rev() {
+        let byte = s[w >> 2];
+        let idx = ((byte >> ((w & 3) * 2)) & 3) as usize;
+        if w < 127 {
+            ed_double(&mut r, false);
+            ed_double(&mut r, true);
+        }
+        ct_select_cached(&mut q, &tbl, idx);
+        ed_add_cached(&mut r, &q, false);
+    }
+    *p = r;
 }
 
 #[inline(never)]
@@ -544,6 +645,57 @@ pub fn public_key_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     pack_point(&p)
 }
 
+#[inline(never)]
+fn sign_with_az(az: &[u8; 64], pubkey: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    // r = SHA512(prefix || msg) mod L
+    let mut hr = Sha512::new();
+    hr.update(&az[32..64]);
+    hr.update(msg);
+    let r_scalar = reduce_hash(&hr.finalize());
+
+    // R = r * B
+    let mut r_pt = [GF_ZERO; 4];
+    scalarbase(&mut r_pt, &r_scalar);
+    let r_enc = pack_point(&r_pt);
+
+    // k = SHA512(R || A || msg) mod L
+    let mut hk = Sha512::new();
+    hk.update(&r_enc);
+    hk.update(pubkey);
+    hk.update(msg);
+    let k_scalar = reduce_hash(&hk.finalize());
+
+    // S = (r + k * s) mod L
+    let mut x = [0i64; 64];
+    for i in 0..32 {
+        x[i] = r_scalar[i] as i64;
+    }
+    for i in 0..32 {
+        for j in 0..32 {
+            x[i + j] += (k_scalar[i] as i64) * (az[j] as i64);
+        }
+    }
+    let s_enc = mod_l(&mut x);
+
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r_enc);
+    sig[32..64].copy_from_slice(&s_enc);
+    sig
+}
+
+/// Signs `msg` with a 32-byte Ed25519 private `seed` and pre-derived 32-byte `pubkey`,
+/// avoiding a redundant basepoint scalar multiplication when `pubkey` is already known.
+#[inline(never)]
+pub fn sign_with_pubkey(seed: &[u8; 32], pubkey: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(seed);
+    let mut az = h.finalize();
+    az[0] &= 248;
+    az[31] &= 63;
+    az[31] |= 64;
+    sign_with_az(&az, pubkey, msg)
+}
+
 /// Signs `msg` with a 32-byte Ed25519 private `seed`, returning the 64-byte signature `(R || S)`.
 #[inline(never)]
 pub fn sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
@@ -560,43 +712,11 @@ pub fn sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     scalarbase(&mut a_pt, &s_scalar);
     let pubkey = pack_point(&a_pt);
 
-    // r = SHA512(prefix || msg) mod L
-    let mut hr = Sha512::new();
-    hr.update(&az[32..64]);
-    hr.update(msg);
-    let r_scalar = reduce_hash(&hr.finalize());
-
-    // R = r * B
-    let mut r_pt = [GF_ZERO; 4];
-    scalarbase(&mut r_pt, &r_scalar);
-    let r_enc = pack_point(&r_pt);
-
-    // k = SHA512(R || A || msg) mod L
-    let mut hk = Sha512::new();
-    hk.update(&r_enc);
-    hk.update(&pubkey);
-    hk.update(msg);
-    let k_scalar = reduce_hash(&hk.finalize());
-
-    // S = (r + k * s) mod L
-    let mut x = [0i64; 64];
-    for i in 0..32 {
-        x[i] = r_scalar[i] as i64;
-    }
-    for i in 0..32 {
-        for j in 0..32 {
-            x[i + j] += (k_scalar[i] as i64) * (s_scalar[j] as i64);
-        }
-    }
-    let s_enc = mod_l(&mut x);
-
-    let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&r_enc);
-    sig[32..64].copy_from_slice(&s_enc);
-    sig
+    sign_with_az(&az, &pubkey, msg)
 }
 
 /// Verifies a 64-byte RFC 8032 Ed25519 `sig` over `msg` against 32-byte `pubkey`.
+/// Uses Shamir's simultaneous double-scalar multiplication (`s*B + k*(-A)`).
 #[inline(never)]
 pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let mut s_bytes = [0u8; 32];
@@ -617,12 +737,44 @@ pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     hk.update(msg);
     let k_scalar = reduce_hash(&hk.finalize());
 
-    let mut sb = [GF_ZERO; 4];
-    let mut k_neg_a = [GF_ZERO; 4];
-    scalarbase(&mut sb, &s_bytes);
-    scalarmult(&mut k_neg_a, &neg_a, &k_scalar);
-    ed_add(&mut sb, &k_neg_a);
-    let check_r = pack_point(&sb);
+    let mut b_ext = [ED_BX, ED_BY, GF_ONE, GF_ZERO];
+    gf_mul(&mut b_ext[3], &ED_BX, &ED_BY);
+    let b_cached = CachedPoint::from_ext(&b_ext, true);
+    let a_cached = CachedPoint::from_ext(&neg_a, true);
+    let mut ba_ext = b_ext;
+    ed_add_cached(&mut ba_ext, &a_cached, true);
+    let ba_cached = CachedPoint::from_ext(&ba_ext, false);
+
+    let mut r = [GF_ZERO, GF_ONE, GF_ONE, GF_ZERO];
+    let mut started = false;
+    for i in (0..=255).rev() {
+        let bs = (s_bytes[i >> 3] >> (i & 7)) & 1;
+        let bk = (k_scalar[i >> 3] >> (i & 7)) & 1;
+        let bits = bs | (bk << 1);
+        if !started {
+            if bits == 0 {
+                continue;
+            }
+            started = true;
+            let q = match bits {
+                1 => &b_cached,
+                2 => &a_cached,
+                _ => &ba_cached,
+            };
+            ed_add_cached(&mut r, q, false);
+        } else if bits == 0 {
+            ed_double(&mut r, false);
+        } else {
+            ed_double(&mut r, true);
+            let q = match bits {
+                1 => &b_cached,
+                2 => &a_cached,
+                _ => &ba_cached,
+            };
+            ed_add_cached(&mut r, q, false);
+        }
+    }
+    let check_r = pack_point(&r);
 
     let mut diff = 0u8;
     for i in 0..32 {
@@ -678,6 +830,7 @@ mod tests {
         );
         assert_eq!(public_key_from_seed(&seed1), pk1);
         assert_eq!(sign(&seed1, b""), sig1);
+        assert_eq!(sign_with_pubkey(&seed1, &pk1, b""), sig1);
         assert!(verify(&pk1, b"", &sig1));
 
         // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
