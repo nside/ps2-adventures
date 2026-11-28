@@ -43,4 +43,4 @@ web --dump gemini://kennedy.gemi.dev/
 web https://lite.duckduckgo.com/lite/
 ```
 
-DNS queries automatically use `DNSIP` (from `/bootopts`, set by `scripts/prep_elks.py --slip` to `GATEWAY=10.0.2.2` where `ps2-slip` proxies TCP `:53`), after checking `/etc/hosts` and an in-memory LRU cache.
+DNS queries automatically use `DNSIP` (from `/bootopts`, set by `scripts/prep_elks.py --slip` to `GATEWAY=10.0.2.2` where `serial-nat` proxies TCP `:53`), after checking `/etc/hosts` and an in-memory LRU cache.

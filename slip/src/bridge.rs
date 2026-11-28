@@ -246,7 +246,7 @@ impl Bridge {
             Err(e) => {
                 self.stats.bad_ip_packets += 1;
                 if self.config.verbose {
-                    eprintln!("[ps2-slip] drop bad IPv4 frame ({} B): {e}", frame.len());
+                    eprintln!("[serial-nat] drop bad IPv4 frame ({} B): {e}", frame.len());
                 }
                 return;
             }
@@ -257,7 +257,7 @@ impl Bridge {
                 if let Some((reply, id, seq)) = handle_icmp_request(pkt.payload) {
                     if self.config.verbose {
                         eprintln!(
-                            "[ps2-slip] ICMP Echo {} -> {} id=0x{:04x} seq={} ({} B)",
+                            "[serial-nat] ICMP Echo {} -> {} id=0x{:04x} seq={} ({} B)",
                             pkt.src,
                             pkt.dst,
                             id,
@@ -290,7 +290,7 @@ impl Bridge {
             other => {
                 if self.config.verbose {
                     eprintln!(
-                        "[ps2-slip] ignore unsupported IPv4 protocol {other} ({} -> {})",
+                        "[serial-nat] ignore unsupported IPv4 protocol {other} ({} -> {})",
                         pkt.src, pkt.dst
                     );
                 }

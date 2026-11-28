@@ -13,7 +13,7 @@ env:
 
 jobs:
   rust-host-tools:
-    name: ps2-slip, ps2-link/ps2-mcp, IMGBOOT v2
+    name: serial-nat, ps2-link/ps2-mcp, IMGBOOT v2
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +30,7 @@ jobs:
           mkdir -p build
           nasm -f bin src/imgboot.asm -o build/imgboot.com
           python3 scripts/test_imgboot.py
-      - name: Lint & test ps2-slip (SLIP + PPP)
+      - name: Lint & test serial-nat (SLIP + PPP)
         run: |
           cargo fmt --check --manifest-path slip/Cargo.toml
           cargo clippy --all-targets --manifest-path slip/Cargo.toml -- -D warnings

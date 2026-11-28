@@ -131,12 +131,12 @@ Upload the new `MON25.COM` with `ps2_put_file` (or `ps2-mon put`), then run
 | `--allow-system-files` | Let `ps2_put_file` and `ps2_run_program` replace `COMMAND.COM`, `IBMBIO.COM`, `IBMDOS.COM`, `CONFIG.SYS`, `AUTOEXEC.BAT` |
 | `--log PATH` | Log of state-changing calls; default `logs/ps2-mcp.log` |
 | `--backup-dir PATH` | Where disk images live; default `backup` |
-| `--elks-addr HOST:PORT` | Default ELKS Telnet endpoint forwarded by `ps2-slip -L 2323:23` (default `127.0.0.1:2323`) |
+| `--elks-addr HOST:PORT` | Default ELKS Telnet endpoint forwarded by `serial-nat -L 2323:23` (default `127.0.0.1:2323`) |
 | `--elks-user NAME` | Default ELKS login username (default `root`) |
 
 ## ELKS Linux-8086 Remote Control (`elks_*` Tools)
 
-When the PS/2 (or 86Box) has booted ELKS Linux-8086 via `IMGBOOT` and `ps2-slip` is bridging `COM1` with `-L 2323:23`, `ps2-mcp` exposes 4 additional MCP tools alongside the 18 DOS `MON25` tools (**22 tools total**):
+When the PS/2 (or 86Box) has booted ELKS Linux-8086 via `IMGBOOT` and `serial-nat` is bridging `COM1` with `-L 2323:23`, `ps2-mcp` exposes 4 additional MCP tools alongside the 18 DOS `MON25` tools (**22 tools total**):
 
 | Tool | Purpose |
 |---|---|

@@ -18,7 +18,7 @@ MON25_COM  := $(BUILD_DIR)/mon25.com
 IMGBOOT_COM := $(BUILD_DIR)/imgboot.com
 MCP_BIN    := uplink/target/release/ps2-mcp
 MON_BIN    := uplink/target/release/ps2-mon
-SLIP_BIN   := slip/target/release/ps2-slip
+SLIP_BIN   := slip/target/release/serial-nat
 WASM86_BIN := wasm86/target/release/wasm86
 UPLINK_SRC := uplink/Cargo.toml uplink/src/main.rs \
               $(shell find uplink/ps2-link uplink/ps2-mcp -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
@@ -73,7 +73,7 @@ imgboot: $(IMGBOOT_COM)
 test-imgboot: $(IMGBOOT_COM)
 	$(UNICORN_PY) scripts/test_imgboot.py
 
-# ps2-slip: zero-sudo userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT bridge (see docs/elks-linux.md)
+# serial-nat: zero-sudo userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT bridge (see docs/elks-linux.md)
 $(SLIP_BIN): $(SLIP_SRC)
 	$(CARGO) build --release --manifest-path slip/Cargo.toml
 

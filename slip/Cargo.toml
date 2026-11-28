@@ -1,11 +1,16 @@
 [package]
-name = "ps2-slip"
+name = "serial-nat"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-sudo userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT and port-forwarding bridge for ELKS, DOS, and vintage serial peers"
+rust-version = "1.84"
 license = "MIT OR Apache-2.0"
+authors = ["Denis Laprise <git@2ni.net>"]
+description = "Zero-sudo userspace SLIP (RFC 1055) and PPP (RFC 1661/1662/1332) IPv4/ICMP/UDP/TCP NAT and port-forwarding router over serial or PTY"
 repository = "https://github.com/nside/ps2-adventures"
-keywords = ["slip", "rfc1055", "retrocomputing", "8086", "elks"]
+homepage = "https://github.com/nside/ps2-adventures/tree/main/slip"
+documentation = "https://docs.rs/serial-nat"
+readme = "README.md"
+keywords = ["slip", "ppp", "nat", "serial", "retrocomputing"]
 categories = ["network-programming", "command-line-utilities"]
 
 [workspace]

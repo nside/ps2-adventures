@@ -211,7 +211,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "elks_connect",
-            "Connect to (or disconnect from) ELKS Linux-8086 over Telnet/TCP (default 127.0.0.1:2323 forwarded via `ps2-slip -L 2323:23`). Automatically logs in unless `user` is empty.",
+            "Connect to (or disconnect from) ELKS Linux-8086 over Telnet/TCP (default 127.0.0.1:2323 forwarded via `serial-nat -L 2323:23`). Automatically logs in unless `user` is empty.",
             json!({
                 "address": { "type": "string", "description": "ELKS Telnet host:port endpoint. Default 127.0.0.1:2323." },
                 "user": { "type": "string", "description": "Login username (pass empty string to skip login). Default \"root\"." },
@@ -509,7 +509,7 @@ impl Server {
                             json!({
                                 "error": "link_down",
                                 "detail": e.to_string(),
-                                "action": "The ELKS Telnet session is not answering. Check that ELKS is booted and `ps2-slip -L 2323:23` is running, then call elks_connect.",
+                                "action": "The ELKS Telnet session is not answering. Check that ELKS is booted and `serial-nat -L 2323:23` is running, then call elks_connect.",
                             })
                         } else {
                             // Start from a fresh connection next time.

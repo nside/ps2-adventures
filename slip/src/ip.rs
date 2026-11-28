@@ -11,11 +11,11 @@ pub const DEFAULT_TTL: u8 = 64;
 
 /// Accumulates big-endian 16-bit words from `data` into `sum` (RFC 1071).
 pub fn checksum_add(mut sum: u32, data: &[u8]) -> u32 {
-    let (chunks, rem) = data.as_chunks::<2>();
-    for c in chunks {
-        sum += u32::from(u16::from_be_bytes(*c));
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
     }
-    if let [last] = rem {
+    if let [last] = chunks.remainder() {
         sum += u32::from(u16::from_be_bytes([*last, 0]));
     }
     sum

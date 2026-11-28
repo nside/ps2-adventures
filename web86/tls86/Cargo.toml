@@ -6,9 +6,13 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.84"
 license = "MIT OR Apache-2.0"
-description = "Compact, zero-dependency #![no_std] TLS 1.3 client (X25519 + ChaCha20-Poly1305 + SHA-256) and streaming gzip/DEFLATE decoder for 16-bit 8086 / embedded Rust"
+authors = ["Denis Laprise <git@2ni.net>"]
+description = "Zero-dependency, zero-alloc #![no_std] TLS 1.3 client (X25519 + ChaCha20-Poly1305 + SHA-256), RFC 8032 Ed25519/SHA-512, and streaming gzip/DEFLATE decoder for 8086 and embedded Rust"
 repository = "https://github.com/nside/ps2-adventures"
-keywords = ["tls13", "no-std", "8086", "x25519", "gzip"]
+homepage = "https://github.com/nside/ps2-adventures/tree/main/web86/tls86"
+documentation = "https://docs.rs/tls86"
+readme = "README.md"
+keywords = ["tls13", "ed25519", "no-std", "8086", "gzip"]
 categories = ["cryptography", "no-std", "network-programming"]
 
 [features]

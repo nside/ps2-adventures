@@ -112,7 +112,7 @@ fn parse_args() -> Result<Config, String> {
 const INSTRUCTIONS: &str = "\
 These tools operate an IBM PS/2 Model 25 (8086 at 8 MHz, 640 KB, MCGA) in two modes: \
 PC-DOS 3.30 over a serial link through the resident MON25 monitor (`ps2_*` tools), and \
-ELKS Linux-8086 over Telnet/TCP through `ps2-slip -L 2323:23` (`elks_*` tools). The target \
+ELKS Linux-8086 over Telnet/TCP through `serial-nat -L 2323:23` (`elks_*` tools). The target \
 may be the real machine or the 86Box emulator; ps2_status says which.
 
 DOS loop: ps2_run_program with NASM source (BITS 16, CPU 8086, ORG 0x100) to \
@@ -120,7 +120,7 @@ assemble, upload and run a .COM file; ps2_read_screen to see the result; ps2_typ
 answer prompts; ps2_abort_program if it hangs.
 
 ELKS loop: elks_connect (default 127.0.0.1:2323, user root) once ELKS is booted with \
-ps2-slip forwarding port 23; elks_status for kernel/RAM/network state; elks_exec to run \
+serial-nat forwarding port 23; elks_status for kernel/RAM/network state; elks_exec to run \
 shell commands with exact exit codes; elks_transfer to read or write files safely.
 
 Things to know:
@@ -130,7 +130,7 @@ screenshot takes about 6 seconds.
 - Addresses are real-mode SEG:OFF in hex, for example B800:0000.
 - A program that hangs with interrupts disabled, or crashes the machine, cuts the link. \
 Tools then fail with error link_down and a person has to restart the machine.
-- MON25 owns COM1 while DOS is running; ps2-slip owns COM1 while ELKS is running.
+- MON25 owns COM1 while DOS is running; serial-nat owns COM1 while ELKS is running.
 - elks_transfer refuses raw block/memory devices (/dev/hda*, /dev/fd*, etc.) unless \
 started with --allow-raw-disk.";
 

@@ -10,7 +10,7 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
 - [x] **Virtual Floppy over Serial (`VFD25` + `ps2-vfd`)** — `INT 13h` `A:` TSR + host daemon over `COM1`.
 - [x] **`wasm86` Compiler (`#![no_std]` Rust → 8086)** — DOS `.COM`, multi-segment DOS MZ `.EXE`, **ELKS Linux-8086** (`a.out` 32 B, medium-model `a.out` 128 KB, OS/2 `NE` up to 256 KB across 4 code segments), `wasm86-sdk`, Unicorn test harness, and 11 examples (incl. Q4_0/Q8_0 Mini-GPT, on-device neural trainer `train86`, MCGA raycaster, Mandelbrot/Julia explorer, CHIP-8, and `elks_hello`).
 - [x] **Universal Floppy Chainloader (`IMGBOOT.COM`)** — 5.2 KB DOS HDD-backed `INT 13h` EBDA shim with `/RO`, `/LOCK`, `/DRY` and 6 Unicorn test suites.
-- [x] **Zero-`sudo` SLIP TCP/IP Router (`ps2-slip`)** — Userspace RFC 1055 SLIP IPv4/ICMP/UDP(DNS)/TCP(incl. `:53` DNS) NAT & port-forwarding bridge over RS-232 or emulator PTY.
+- [x] **Zero-`sudo` SLIP TCP/IP Router (`serial-nat`)** — Userspace RFC 1055 SLIP IPv4/ICMP/UDP(DNS)/TCP(incl. `:53` DNS) NAT & port-forwarding bridge over RS-232 or emulator PTY.
 - [x] **Standalone `#![no_std]` Crypto & Browser Engines (`web86/tls86` + `web86/browser`)** — Native 8086 TLS 1.3 (`X25519` + `ChaCha20-Poly1305` + `SHA-256`/`HKDF`) + streaming `gzip` + HTTP/1.1, Gopher, streaming HTML/forms/tables, and 80×25 ANSI TUI.
 
 ---
@@ -27,7 +27,7 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
 
 - [ ] **Real IBM PS/2 Model 25 (`8525-004`) Bring-Up:**
   - Deploy `IMGBOOT.COM` + `ELKS.IMG` (with `/bin/web`, `/bin/ssh86`, `/bin/chat86`, `/bin/gpt`) over `COM1` via `scripts/deploy_ps2.sh`.
-  - Cold-boot ELKS Linux-8086 on physical 8 MHz 8086 silicon with `/LOCK`, bring up `ps2-slip` at 38,400 bps (and test 57,600 / 115,200 bps), and verify live `http://` + on-device TLS 1.3 `https://` from the physical keyboard and MCGA CRT.
+  - Cold-boot ELKS Linux-8086 on physical 8 MHz 8086 silicon with `/LOCK`, bring up `serial-nat` at 38,400 bps (and test 57,600 / 115,200 bps), and verify live `http://` + on-device TLS 1.3 `https://` from the physical keyboard and MCGA CRT.
   - Complete full archival backup of the physical BIOS ROM and 20 MB fixed disk via `ps2-mon`.
 - [x] **8086 Assembly Crypto Intrinsics in `wasm86`:**
   - Implemented pure-8086 `sha256_compress_asm`, `chacha20_block_asm`, and `x25519_gf_mul_asm` in `wasm86` + `wasm86_sdk::crypto` + `tls86` `asm-crypto` feature, verified bit-for-bit against NIST FIPS 180-4 / RFC 8439 / RFC 7748 vectors under Unicorn (**8.56× speedup**: `292.1M -> 34.1M` 8086 insns; full live TLS 1.3 HTTPS page fetch in `76.2M` insns).
@@ -43,7 +43,7 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
 - [x] **Off-Hardware ELKS CI Emulator (`wasm86/tools/elks-emu.py`):**
   - Built Unicorn 8086 ELKS `INT 80h` harness supporting 32 B `a.out`, 64 B medium `a.out`, and multi-segment OS/2 `NE` with pluggable VFS & `VirtualSocket`, integrated into `wasm86` tests and `.github/workflows/ci.yml`.
 - [ ] **Standalone Packaging & Releases:**
-  - Publish `wasm86`, `wasm86-sdk`, `tls86`, and `ps2-slip` to `crates.io` and cut GitHub binary releases.
+  - Publish `wasm86`, `wasm86-sdk`, `tls86`, and `serial-nat` to `crates.io` and cut GitHub binary releases.
 
 ---
 
@@ -73,7 +73,7 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
 
 ## Phase 5 — Universal Retro-PC Networking & Hardware-in-the-Loop CI
 
-- [x] **PPP (RFC 1661 / RFC 1662 / RFC 1332) Mode in `ps2-slip` (`--ppp`):**
+- [x] **PPP (RFC 1661 / RFC 1662 / RFC 1332) Mode in `serial-nat` (`--ppp`):**
   - Implemented HDLC async framing + 16-bit CCITT FCS, LCP & IPCP negotiation (IPv4 + DNS assignment, Echo, Protocol-Reject, ACFC/PFC), and shared IPv4 NAT/forwarding; 30/30 unit + 3 integration tests passing.
 - [x] **`IMGBOOT` v2.0 Multi-OS Boot Menu (`/MENU` + `IMGBOOT.CFG`):**
   - Added interactive text-mode menu (up to 8 entries, `DEFAULT=`, `TIMEOUT=` countdown, quick-boot `1`–`8`, clean `ESC`/`EXIT` return to DOS) in `7,557 bytes` pure 8086; 8/8 Unicorn test suites passing.

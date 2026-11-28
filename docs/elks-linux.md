@@ -12,7 +12,7 @@ This guide describes our reusable, non-destructive stack for booting native 16-b
   |       |  (4 KB EBDA INT 13h shim at    |                 |                              |
   |       |   9F00:0000; HDD C: locked)    |                 |                              |
   |       v                                |                 |                              |
-  | ELKS v0.9.2 (Linux-8086, root=/dev/fd0)|   COM1 RS-232   | ps2-slip (userspace Rust)    |
+  | ELKS v0.9.2 (Linux-8086, root=/dev/fd0)|   COM1 RS-232   | serial-nat (userspace Rust)    |
   |  - /bin/init (tty1..tty3)              |   38,400 8N1    |  - RFC 1055 SLIP framing     |
   |  - ktcp (10.0.2.15, GW 10.0.2.2)       |<===============>|  - IPv4 + ICMP Echo responder|
   |  - httpd (:80), telnetd (:23), ftpd    |  tx-gap 1500us  |  - UDP NAT + DNS :53 proxy   |
@@ -26,14 +26,14 @@ The three components are independently reusable:
 
 1. **[`IMGBOOT.COM` v2.0](imgboot.md)** (`src/imgboot.asm`): Boots any floppy image from `C:` via a 4 KB EBDA `INT 13h` shim with `/LOCK` write protection and an interactive `/MENU` + `IMGBOOT.CFG` multi-OS boot menu.
 2. **[`scripts/prep_elks.py`](../scripts/prep_elks.py)**: Reproducibly customizes an official ELKS FAT12 floppy image (`fd1440-fat.img`) without altering the original download (including `DNSIP=` for TCP DNS and `--web` / `--install` to pre-install on-device Rust binaries).
-3. **[`ps2-slip`](../slip/)**: Standalone, zero-`sudo`, zero-external-network-crate Rust userspace **SLIP (RFC 1055)** and **PPP (RFC 1661/1662/1332)** IPv4/ICMP/UDP(DNS)/TCP(incl. `:53` DNS) NAT & port-forwarding daemon (depends only on `std` + `libc`).
+3. **[`serial-nat`](../slip/)**: Standalone, zero-`sudo`, zero-external-network-crate Rust userspace **SLIP (RFC 1055)** and **PPP (RFC 1661/1662/1332)** IPv4/ICMP/UDP(DNS)/TCP(incl. `:53` DNS) NAT & port-forwarding daemon (depends only on `std` + `libc`).
 
 ## PPP Mode (`--ppp`, RFC 1661 / RFC 1662 / RFC 1332)
 
-Pass `--ppp` to `ps2-slip` to speak standard asynchronous PPP (HDLC framing + 16-bit CCITT FCS, LCP negotiation with MRU/ACCM/Magic-Number/PFC/ACFC/Echo, IPCP IPv4 + primary/secondary DNS assignment, and Protocol-Reject) over RS-232 or emulator PTY—allowing DOS (`mTCP`/Trumpet), Windows 3.1/95, classic Mac, Amiga, or vintage Unix PPP clients to connect with zero `sudo`:
+Pass `--ppp` to `serial-nat` to speak standard asynchronous PPP (HDLC framing + 16-bit CCITT FCS, LCP negotiation with MRU/ACCM/Magic-Number/PFC/ACFC/Echo, IPCP IPv4 + primary/secondary DNS assignment, and Protocol-Reject) over RS-232 or emulator PTY—allowing DOS (`mTCP`/Trumpet), Windows 3.1/95, classic Mac, Amiga, or vintage Unix PPP clients to connect with zero `sudo`:
 
 ```sh
-slip/target/release/ps2-slip --port "$PS2_PORT" --ppp -L 2323:23 --verbose
+slip/target/release/serial-nat --port "$PS2_PORT" --ppp -L 2323:23 --verbose
 ```
 
 ## On-Device 8086 Rust Internet & AI Suite
@@ -49,7 +49,7 @@ Using [`wasm86 --format elks`](../wasm86/README.md), this repo builds four stand
 
 ```sh
 make imgboot       # assemble build/imgboot.com (5,232 bytes)
-make slip          # build slip/target/release/ps2-slip
+make slip          # build slip/target/release/serial-nat
 make test-imgboot  # run 6 Unicorn 8086 bootloader test suites
 make test-slip     # run 27 SLIP framing, IPv4/ICMP/UDP/TCP, and PTY tests
 ```
@@ -99,7 +99,7 @@ uplink/target/release/ps2-mon --port "$PS2_PORT" run 'MKDIR C:\ELKS'
 uplink/target/release/ps2-mon --port "$PS2_PORT" put build/elks/ELKS.IMG 'C:\ELKS\ELKS.IMG'
 ```
 
-## 4. Boot ELKS and Start `ps2-slip`
+## 4. Boot ELKS and Start `serial-nat`
 
 1. **Dry-run first (optional, safe check without leaving DOS):**
    ```text
@@ -110,9 +110,9 @@ uplink/target/release/ps2-mon --port "$PS2_PORT" put build/elks/ELKS.IMG 'C:\ELK
    C:\ASSIST2>IMGBOOT C:\ELKS\ELKS.IMG /LOCK
    ```
    *(You can also trigger this remotely via `ps2-mon --port "$PS2_PORT" type 'C:\ASSIST2\IMGBOOT C:\ELKS\ELKS.IMG /LOCK\n'`, which exits immediately and frees `COM1`.)*
-3. **Start the host SLIP bridge (`ps2-slip`) on macOS/Linux:**
+3. **Start the host SLIP bridge (`serial-nat`) on macOS/Linux:**
    ```sh
-   slip/target/release/ps2-slip --port "$PS2_PORT" -L 2323:23 -L 8086:80 --verbose
+   slip/target/release/serial-nat --port "$PS2_PORT" -L 2323:23 -L 8086:80 --verbose
    ```
    Wait ~25 seconds for ELKS to finish `/etc/rc.sys` and launch `ktcp`, `telnetd`, `httpd`, and `ftpd`.
 4. **Connect from macOS/Linux:**
@@ -130,7 +130,7 @@ uplink/target/release/ps2-mon --port "$PS2_PORT" put build/elks/ELKS.IMG 'C:\ELK
    meminfo
    df
    net show
-   ping -c 3 10.0.2.2                     # ICMP Echo against ps2-slip gateway
+   ping -c 3 10.0.2.2                     # ICMP Echo against serial-nat gateway
    mount -t msdos /dev/hda1 /mnt          # Read-only view of PC-DOS 3.30 C:\ (/LOCK blocks writes!)
    ls /mnt/assist2
    umount /mnt
@@ -146,7 +146,7 @@ mmd   -i "build/emu/ps2_20mb.img@@8704" ::/ELKS 2>/dev/null || true
 mcopy -o -i "build/emu/ps2_20mb.img@@8704" build/elks/ELKS.IMG ::/ELKS/ELKS.IMG
 
 uplink/target/release/ps2-mon --emulator type 'C:\ASSIST2\IMGBOOT C:\ELKS\ELKS.IMG /LOCK\n'
-slip/target/release/ps2-slip --emulator -L 2323:23 -L 8086:80 --verbose
+slip/target/release/serial-nat --emulator -L 2323:23 -L 8086:80 --verbose
 ```
 
 ## Hardware Notes: 8250 UART Pacing (`--tx-gap-us`)
@@ -154,7 +154,7 @@ slip/target/release/ps2-slip --emulator -L 2323:23 -L 8086:80 --verbose
 The IBM PS/2 Model 25 (and 86Box's XT/PS2 emulation) uses a **non-FIFO 8250/16450 UART** with a 1-byte receive holding register on an **8 MHz 8086**. During empirical testing on 86Box:
 
 - At `--tx-gap-us 0` or `--tx-gap-us 500`, bursts from the host at 38,400 baud overrun the 8250 RX register while ELKS services `IRQ4`, causing `ktcp` to drop incoming SLIP frames.
-- At **`--tx-gap-us 1500`** (now the default in `ps2-slip`), SLIP operates with **0% packet loss**. On faster machines equipped with a 16550A FIFO UART, pass `--tx-gap-us 0` for full line rate.
+- At **`--tx-gap-us 1500`** (now the default in `serial-nat`), SLIP operates with **0% packet loss**. On faster machines equipped with a 16550A FIFO UART, pass `--tx-gap-us 0` for full line rate.
 
 ## Verified 86Box Run (Unattended Single-`COM1` Cold Boot)
 

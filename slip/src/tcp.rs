@@ -668,7 +668,7 @@ impl TcpProxy {
     {
         let Some(seg) = TcpSegment::parse(src_ip, dst_ip, raw_tcp) else {
             if self.verbose {
-                eprintln!("[ps2-slip] drop malformed/bad-checksum TCP {src_ip} -> {dst_ip}");
+                eprintln!("[serial-nat] drop malformed/bad-checksum TCP {src_ip} -> {dst_ip}");
             }
             return;
         };
@@ -723,7 +723,7 @@ impl TcpProxy {
                 if valid_rst {
                     if self.verbose {
                         eprintln!(
-                            "[ps2-slip] TCP RST from guest {}:{} <-> {}:{}",
+                            "[serial-nat] TCP RST from guest {}:{} <-> {}:{}",
                             key.guest_ip, key.guest_port, key.remote_ip, key.remote_port
                         );
                     }
@@ -749,7 +749,7 @@ impl TcpProxy {
                                 conn.send_ack(emit_ip);
                                 if self.verbose {
                                     eprintln!(
-                                        "[ps2-slip] TCP inbound ESTABLISHED {}:{} -> {}:{} (mss={}, wnd={})",
+                                        "[serial-nat] TCP inbound ESTABLISHED {}:{} -> {}:{} (mss={}, wnd={})",
                                         key.remote_ip,
                                         key.remote_port,
                                         key.guest_ip,
@@ -796,7 +796,7 @@ impl TcpProxy {
                             conn.rtx_deadline = None;
                             if self.verbose {
                                 eprintln!(
-                                    "[ps2-slip] TCP outbound ESTABLISHED {}:{} -> {}:{} (mss={}, wnd={})",
+                                    "[serial-nat] TCP outbound ESTABLISHED {}:{} -> {}:{} (mss={}, wnd={})",
                                     key.guest_ip,
                                     key.guest_port,
                                     key.remote_ip,
@@ -861,7 +861,7 @@ impl TcpProxy {
             Err(e) => {
                 if self.verbose {
                     eprintln!(
-                        "[ps2-slip] TCP outbound connect {} failed immediately: {e}",
+                        "[serial-nat] TCP outbound connect {} failed immediately: {e}",
                         target
                     );
                 }
@@ -913,7 +913,7 @@ impl TcpProxy {
 
         if self.verbose {
             eprintln!(
-                "[ps2-slip] TCP outbound SYN {}:{} -> {}:{} (host={}, connected={})",
+                "[serial-nat] TCP outbound SYN {}:{} -> {}:{} (host={}, connected={})",
                 key.guest_ip, key.guest_port, key.remote_ip, key.remote_port, target, connected_now
             );
         }
@@ -987,7 +987,7 @@ impl TcpProxy {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         if self.verbose {
-                            eprintln!("[ps2-slip] listener accept error: {e}");
+                            eprintln!("[serial-nat] listener accept error: {e}");
                         }
                         break;
                     }
@@ -998,7 +998,7 @@ impl TcpProxy {
         for (stream, peer, guest_port) in accepted {
             let Some(remote_port) = self.allocate_ephemeral_port(guest_port) else {
                 if self.verbose {
-                    eprintln!("[ps2-slip] no free ephemeral ports for inbound {peer}");
+                    eprintln!("[serial-nat] no free ephemeral ports for inbound {peer}");
                 }
                 continue;
             };
@@ -1038,7 +1038,7 @@ impl TcpProxy {
             emit_ip(key.remote_ip, key.guest_ip, PROTO_TCP, &syn);
             if self.verbose {
                 eprintln!(
-                    "[ps2-slip] TCP inbound SYN {peer} -> {}:{} (src {}:{})",
+                    "[serial-nat] TCP inbound SYN {peer} -> {}:{} (src {}:{})",
                     key.guest_ip, key.guest_port, key.remote_ip, key.remote_port
                 );
             }
@@ -1056,7 +1056,7 @@ impl TcpProxy {
                     if now.duration_since(conn.created_at) >= CONNECT_TIMEOUT {
                         if verbose {
                             eprintln!(
-                                "[ps2-slip] TCP outbound connect timeout {}:{}",
+                                "[serial-nat] TCP outbound connect timeout {}:{}",
                                 key.remote_ip, key.remote_port
                             );
                         }
@@ -1092,7 +1092,7 @@ impl TcpProxy {
                             ConnectStatus::Failed(e) => {
                                 if verbose {
                                     eprintln!(
-                                        "[ps2-slip] TCP outbound connect {}:{} failed: {e}",
+                                        "[serial-nat] TCP outbound connect {}:{} failed: {e}",
                                         key.remote_ip, key.remote_port
                                     );
                                 }
@@ -1145,7 +1145,7 @@ impl TcpProxy {
                     if conn.retries >= MAX_RETRIES {
                         if verbose {
                             eprintln!(
-                                "[ps2-slip] TCP retransmit limit reached {}:{} <-> {}:{}",
+                                "[serial-nat] TCP retransmit limit reached {}:{} <-> {}:{}",
                                 key.guest_ip, key.guest_port, key.remote_ip, key.remote_port
                             );
                         }
@@ -1168,7 +1168,7 @@ impl TcpProxy {
             if now.duration_since(conn.last_active) >= idle_limit {
                 if verbose {
                     eprintln!(
-                        "[ps2-slip] TCP idle timeout {}:{} <-> {}:{}",
+                        "[serial-nat] TCP idle timeout {}:{} <-> {}:{}",
                         key.guest_ip, key.guest_port, key.remote_ip, key.remote_port
                     );
                 }

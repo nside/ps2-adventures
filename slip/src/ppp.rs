@@ -1,7 +1,7 @@
 //! RFC 1661 / RFC 1662 / RFC 1332 Point-to-Point Protocol (PPP) framing and
 //! control-protocol engine (HDLC-like async framing, LCP, IPCP, and IPv4).
 //!
-//! Enables `ps2-slip --ppp` to act as a zero-`sudo` userspace PPP server for
+//! Enables `serial-nat --ppp` to act as a zero-`sudo` userspace PPP server for
 //! MS-DOS (`mTCP`/`EPPPD`/Trumpet), Windows 3.1/95, classic Mac, Amiga, and
 //! vintage Unix guests over RS-232 or an emulator PTY.
 
@@ -720,7 +720,7 @@ impl PppSession {
         let frames = self.decoder.push_bytes(bytes);
         if self.config.verbose && self.decoder.bad_fcs_drops > prev_bad_fcs {
             eprintln!(
-                "[ps2-slip:ppp] dropped {} frame(s) with bad FCS (total={})",
+                "[serial-nat:ppp] dropped {} frame(s) with bad FCS (total={})",
                 self.decoder.bad_fcs_drops - prev_bad_fcs,
                 self.decoder.bad_fcs_drops
             );
@@ -781,7 +781,7 @@ impl PppSession {
     fn set_lcp_state(&mut self, next: CpState) {
         if self.lcp_state != next {
             if self.config.verbose {
-                eprintln!("[ps2-slip:ppp] LCP {:?} -> {:?}", self.lcp_state, next);
+                eprintln!("[serial-nat:ppp] LCP {:?} -> {:?}", self.lcp_state, next);
             }
             self.lcp_state = next;
         }
@@ -790,7 +790,7 @@ impl PppSession {
     fn set_ipcp_state(&mut self, next: CpState) {
         if self.ipcp_state != next {
             if self.config.verbose {
-                eprintln!("[ps2-slip:ppp] IPCP {:?} -> {:?}", self.ipcp_state, next);
+                eprintln!("[serial-nat:ppp] IPCP {:?} -> {:?}", self.ipcp_state, next);
             }
             self.ipcp_state = next;
         }
@@ -828,7 +828,7 @@ impl PppSession {
         }
         if self.config.verbose {
             eprintln!(
-                "[ps2-slip:ppp] TX LCP Conf-Req id={} (mru={:?}, accm={:?})",
+                "[serial-nat:ppp] TX LCP Conf-Req id={} (mru={:?}, accm={:?})",
                 self.lcp_conf_req_id,
                 self.lcp_offer_mru.then_some(self.local_mru),
                 self.lcp_offer_accm
@@ -851,7 +851,7 @@ impl PppSession {
         }
         if self.config.verbose {
             eprintln!(
-                "[ps2-slip:ppp] TX IPCP Conf-Req id={} (ip={:?})",
+                "[serial-nat:ppp] TX IPCP Conf-Req id={} (ip={:?})",
                 self.ipcp_conf_req_id,
                 self.ipcp_offer_ip.then_some(self.config.gateway_ip)
             );
@@ -866,7 +866,7 @@ impl PppSession {
         self.set_lcp_state(CpState::Opened);
         if self.config.verbose {
             eprintln!(
-                "[ps2-slip:ppp] LCP OPENED (peer_mru={}, tx_accm=0x{:08x}, pfc={}, acfc={})",
+                "[serial-nat:ppp] LCP OPENED (peer_mru={}, tx_accm=0x{:08x}, pfc={}, acfc={})",
                 self.active_peer_lcp.mru,
                 self.active_peer_lcp.tx_accm,
                 self.active_peer_lcp.pfc,
@@ -944,7 +944,7 @@ impl PppSession {
         let id = self.alloc_lcp_id();
         if self.config.verbose {
             eprintln!(
-                "[ps2-slip:ppp] TX LCP Protocol-Reject id={} proto=0x{:04x} ({} B)",
+                "[serial-nat:ppp] TX LCP Protocol-Reject id={} proto=0x{:04x} ({} B)",
                 id,
                 proto,
                 info.len()
@@ -965,7 +965,7 @@ impl PppSession {
             CODE_CONF_REJ => self.handle_lcp_conf_rej(pkt, now, tx_out),
             CODE_TERM_REQ => {
                 if self.config.verbose {
-                    eprintln!("[ps2-slip:ppp] RX LCP Term-Req id={} -> Term-Ack", pkt.id);
+                    eprintln!("[serial-nat:ppp] RX LCP Term-Req id={} -> Term-Ack", pkt.id);
                 }
                 self.send_lcp(CODE_TERM_ACK, pkt.id, pkt.data, tx_out);
                 self.on_lcp_down();
@@ -981,7 +981,7 @@ impl PppSession {
             }
             CODE_CODE_REJ => {
                 if self.config.verbose {
-                    eprintln!("[ps2-slip:ppp] RX LCP Code-Reject id={}", pkt.id);
+                    eprintln!("[serial-nat:ppp] RX LCP Code-Reject id={}", pkt.id);
                 }
             }
             CODE_PROTO_REJ => {
@@ -989,7 +989,7 @@ impl PppSession {
                     let rejected = u16::from_be_bytes([pkt.data[0], pkt.data[1]]);
                     if self.config.verbose {
                         eprintln!(
-                            "[ps2-slip:ppp] RX LCP Protocol-Reject for 0x{:04x}",
+                            "[serial-nat:ppp] RX LCP Protocol-Reject for 0x{:04x}",
                             rejected
                         );
                     }
@@ -1008,7 +1008,7 @@ impl PppSession {
                 reply.extend_from_slice(&pkt.data[4..]);
                 if self.config.verbose {
                     eprintln!(
-                        "[ps2-slip:ppp] RX LCP Echo-Req id={} ({} B) -> Echo-Reply",
+                        "[serial-nat:ppp] RX LCP Echo-Req id={} ({} B) -> Echo-Reply",
                         pkt.id,
                         pkt.data.len() - 4
                     );
@@ -1025,7 +1025,7 @@ impl PppSession {
                 let id = self.alloc_lcp_id();
                 if self.config.verbose {
                     eprintln!(
-                        "[ps2-slip:ppp] RX unknown LCP code {unknown} -> Code-Reject id={id}"
+                        "[serial-nat:ppp] RX unknown LCP code {unknown} -> Code-Reject id={id}"
                     );
                 }
                 self.send_lcp(CODE_CODE_REJ, id, &pkt.raw[..trunc], tx_out);
@@ -1102,7 +1102,7 @@ impl PppSession {
         if !rejected.is_empty() {
             if self.config.verbose {
                 eprintln!(
-                    "[ps2-slip:ppp] RX LCP Conf-Req id={} -> Conf-Rej ({} B)",
+                    "[serial-nat:ppp] RX LCP Conf-Req id={} -> Conf-Rej ({} B)",
                     pkt.id,
                     rejected.len()
                 );
@@ -1114,7 +1114,7 @@ impl PppSession {
         } else if !naked.is_empty() {
             if self.config.verbose {
                 eprintln!(
-                    "[ps2-slip:ppp] RX LCP Conf-Req id={} -> Conf-Nak ({} B)",
+                    "[serial-nat:ppp] RX LCP Conf-Req id={} -> Conf-Nak ({} B)",
                     pkt.id,
                     naked.len()
                 );
@@ -1126,7 +1126,7 @@ impl PppSession {
         } else {
             self.pending_peer_lcp = proposed;
             if self.config.verbose {
-                eprintln!("[ps2-slip:ppp] RX LCP Conf-Req id={} -> Conf-Ack", pkt.id);
+                eprintln!("[serial-nat:ppp] RX LCP Conf-Req id={} -> Conf-Ack", pkt.id);
             }
             self.send_lcp(CODE_CONF_ACK, pkt.id, pkt.data, tx_out);
             match self.lcp_state {
@@ -1143,7 +1143,7 @@ impl PppSession {
             return;
         }
         if self.config.verbose {
-            eprintln!("[ps2-slip:ppp] RX LCP Conf-Ack id={}", pkt.id);
+            eprintln!("[serial-nat:ppp] RX LCP Conf-Ack id={}", pkt.id);
         }
         match self.lcp_state {
             CpState::ReqSent => self.set_lcp_state(CpState::AckRcvd),
@@ -1170,7 +1170,7 @@ impl PppSession {
             return;
         };
         if self.config.verbose {
-            eprintln!("[ps2-slip:ppp] RX LCP Conf-Nak id={}", pkt.id);
+            eprintln!("[serial-nat:ppp] RX LCP Conf-Nak id={}", pkt.id);
         }
         for opt in options {
             match opt.opt_type {
@@ -1213,7 +1213,7 @@ impl PppSession {
             return;
         };
         if self.config.verbose {
-            eprintln!("[ps2-slip:ppp] RX LCP Conf-Rej id={}", pkt.id);
+            eprintln!("[serial-nat:ppp] RX LCP Conf-Rej id={}", pkt.id);
         }
         for opt in options {
             match opt.opt_type {
@@ -1253,7 +1253,10 @@ impl PppSession {
             CODE_CONF_REJ => self.handle_ipcp_conf_rej(pkt, now, tx_out),
             CODE_TERM_REQ => {
                 if self.config.verbose {
-                    eprintln!("[ps2-slip:ppp] RX IPCP Term-Req id={} -> Term-Ack", pkt.id);
+                    eprintln!(
+                        "[serial-nat:ppp] RX IPCP Term-Req id={} -> Term-Ack",
+                        pkt.id
+                    );
                 }
                 self.send_ipcp(CODE_TERM_ACK, pkt.id, pkt.data, tx_out);
                 self.assigned_guest_ip = None;
@@ -1269,7 +1272,7 @@ impl PppSession {
             }
             CODE_CODE_REJ => {
                 if self.config.verbose {
-                    eprintln!("[ps2-slip:ppp] RX IPCP Code-Reject id={}", pkt.id);
+                    eprintln!("[serial-nat:ppp] RX IPCP Code-Reject id={}", pkt.id);
                 }
             }
             unknown => {
@@ -1278,7 +1281,7 @@ impl PppSession {
                 let id = self.alloc_ipcp_id();
                 if self.config.verbose {
                     eprintln!(
-                        "[ps2-slip:ppp] RX unknown IPCP code {unknown} -> Code-Reject id={id}"
+                        "[serial-nat:ppp] RX unknown IPCP code {unknown} -> Code-Reject id={id}"
                     );
                 }
                 self.send_ipcp(CODE_CODE_REJ, id, &pkt.raw[..trunc], tx_out);
@@ -1346,7 +1349,7 @@ impl PppSession {
         if !rejected.is_empty() {
             if self.config.verbose {
                 eprintln!(
-                    "[ps2-slip:ppp] RX IPCP Conf-Req id={} -> Conf-Rej ({} B)",
+                    "[serial-nat:ppp] RX IPCP Conf-Req id={} -> Conf-Rej ({} B)",
                     pkt.id,
                     rejected.len()
                 );
@@ -1358,7 +1361,7 @@ impl PppSession {
         } else if !naked.is_empty() {
             if self.config.verbose {
                 eprintln!(
-                    "[ps2-slip:ppp] RX IPCP Conf-Req id={} -> Conf-Nak (assigning guest={}, dns={})",
+                    "[serial-nat:ppp] RX IPCP Conf-Req id={} -> Conf-Nak (assigning guest={}, dns={})",
                     pkt.id, self.config.guest_ip, self.config.dns_ip
                 );
             }
@@ -1368,7 +1371,10 @@ impl PppSession {
             }
         } else {
             if self.config.verbose {
-                eprintln!("[ps2-slip:ppp] RX IPCP Conf-Req id={} -> Conf-Ack", pkt.id);
+                eprintln!(
+                    "[serial-nat:ppp] RX IPCP Conf-Req id={} -> Conf-Ack",
+                    pkt.id
+                );
             }
             self.assigned_guest_ip = Some(peer_ip.unwrap_or(self.config.guest_ip));
             self.send_ipcp(CODE_CONF_ACK, pkt.id, pkt.data, tx_out);
@@ -1378,7 +1384,7 @@ impl PppSession {
                     self.set_ipcp_state(CpState::Opened);
                     if self.config.verbose {
                         eprintln!(
-                            "[ps2-slip:ppp] IPCP OPENED (guest={}, gateway={}, dns={})",
+                            "[serial-nat:ppp] IPCP OPENED (guest={}, gateway={}, dns={})",
                             self.config.guest_ip, self.config.gateway_ip, self.config.dns_ip
                         );
                     }
@@ -1394,7 +1400,7 @@ impl PppSession {
             return;
         }
         if self.config.verbose {
-            eprintln!("[ps2-slip:ppp] RX IPCP Conf-Ack id={}", pkt.id);
+            eprintln!("[serial-nat:ppp] RX IPCP Conf-Ack id={}", pkt.id);
         }
         match self.ipcp_state {
             CpState::ReqSent => self.set_ipcp_state(CpState::AckRcvd),
@@ -1402,7 +1408,7 @@ impl PppSession {
                 self.set_ipcp_state(CpState::Opened);
                 if self.config.verbose {
                     eprintln!(
-                        "[ps2-slip:ppp] IPCP OPENED (guest={}, gateway={}, dns={})",
+                        "[serial-nat:ppp] IPCP OPENED (guest={}, gateway={}, dns={})",
                         self.config.guest_ip, self.config.gateway_ip, self.config.dns_ip
                     );
                 }
@@ -1421,7 +1427,7 @@ impl PppSession {
             return;
         }
         if self.config.verbose {
-            eprintln!("[ps2-slip:ppp] RX IPCP Conf-Nak id={}", pkt.id);
+            eprintln!("[serial-nat:ppp] RX IPCP Conf-Nak id={}", pkt.id);
         }
         // As gateway server, keep our configured gateway_ip and resend Configure-Request.
         match self.ipcp_state {
@@ -1445,7 +1451,7 @@ impl PppSession {
             return;
         };
         if self.config.verbose {
-            eprintln!("[ps2-slip:ppp] RX IPCP Conf-Rej id={}", pkt.id);
+            eprintln!("[serial-nat:ppp] RX IPCP Conf-Rej id={}", pkt.id);
         }
         for opt in options {
             if opt.opt_type == IPCP_OPT_IP_ADDR {

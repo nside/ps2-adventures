@@ -1,5 +1,5 @@
 //! Remote-control session for ELKS Linux-8086 over Telnet/TCP (e.g. via
-//! `ps2-slip -L 2323:23`).
+//! `serial-nat -L 2323:23`).
 //!
 //! Layers:
 //! - [`TelnetFilter`]: stateful RFC 854 Telnet IAC negotiation & subnegotiation
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::client::{Error, Result};
 
-/// Default Telnet endpoint exposed by `ps2-slip -L 2323:23`.
+/// Default Telnet endpoint exposed by `serial-nat -L 2323:23`.
 pub const DEFAULT_ELKS_ADDR: &str = "127.0.0.1:2323";
 
 /// Default login user on ELKS Linux-8086.
@@ -479,7 +479,7 @@ pub struct ElksSession<T> {
 
 impl ElksSession<TcpStream> {
     /// Connects to an ELKS Telnet endpoint (for example `127.0.0.1:2323`
-    /// exposed by `ps2-slip -L 2323:23`).
+    /// exposed by `serial-nat -L 2323:23`).
     pub fn connect_tcp(addr: &str, timeout: Duration) -> Result<Self> {
         let addrs: Vec<_> = addr
             .to_socket_addrs()

@@ -133,7 +133,7 @@ impl UdpProxy {
     ) {
         let Some(dgram) = UdpDatagram::parse(src_ip, dst_ip, raw_udp) else {
             if self.verbose {
-                eprintln!("[ps2-slip] drop malformed/bad-checksum UDP from {src_ip} -> {dst_ip}");
+                eprintln!("[serial-nat] drop malformed/bad-checksum UDP from {src_ip} -> {dst_ip}");
             }
             return;
         };
@@ -170,7 +170,7 @@ impl UdpProxy {
                 Ok(sock) => {
                     if let Err(e) = sock.set_nonblocking(true) {
                         if self.verbose {
-                            eprintln!("[ps2-slip] UDP set_nonblocking failed: {e}");
+                            eprintln!("[serial-nat] UDP set_nonblocking failed: {e}");
                         }
                         return;
                     }
@@ -185,7 +185,7 @@ impl UdpProxy {
                 }
                 Err(e) => {
                     if self.verbose {
-                        eprintln!("[ps2-slip] UDP bind failed: {e}");
+                        eprintln!("[serial-nat] UDP bind failed: {e}");
                     }
                     return;
                 }
@@ -196,7 +196,7 @@ impl UdpProxy {
             sess.last_active = now;
             if self.verbose {
                 eprintln!(
-                    "[ps2-slip] UDP TX {src_ip}:{} -> {dst_ip}:{} (via {}) {} B",
+                    "[serial-nat] UDP TX {src_ip}:{} -> {dst_ip}:{} (via {}) {} B",
                     dgram.src_port,
                     dgram.dst_port,
                     sess.host_target,
@@ -205,7 +205,7 @@ impl UdpProxy {
             }
             if let Err(e) = sess.socket.send_to(dgram.payload, sess.host_target) {
                 if self.verbose {
-                    eprintln!("[ps2-slip] UDP send_to {} failed: {e}", sess.host_target);
+                    eprintln!("[serial-nat] UDP send_to {} failed: {e}", sess.host_target);
                 }
             }
         }
@@ -228,7 +228,7 @@ impl UdpProxy {
                         if n > max_udp_payload {
                             if self.verbose {
                                 eprintln!(
-                                    "[ps2-slip] drop oversized UDP reply ({n} B > max {max_udp_payload} B)"
+                                    "[serial-nat] drop oversized UDP reply ({n} B > max {max_udp_payload} B)"
                                 );
                             }
                             continue;
@@ -242,7 +242,7 @@ impl UdpProxy {
                         );
                         if self.verbose {
                             eprintln!(
-                                "[ps2-slip] UDP RX {}:{} -> {}:{} {n} B",
+                                "[serial-nat] UDP RX {}:{} -> {}:{} {n} B",
                                 key.orig_dst_ip, key.orig_dst_port, key.guest_ip, key.guest_port
                             );
                         }
@@ -252,7 +252,7 @@ impl UdpProxy {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         if self.verbose {
-                            eprintln!("[ps2-slip] UDP recv_from error: {e}");
+                            eprintln!("[serial-nat] UDP recv_from error: {e}");
                         }
                         dead_keys.push(key);
                         break;

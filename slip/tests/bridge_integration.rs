@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `ps2-slip` covering ICMP, UDP/DNS,
+//! End-to-end integration tests for `serial-nat` covering ICMP, UDP/DNS,
 //! inbound TCP port-forwarding, outbound TCP NAT, flow control, retransmits,
 //! and real POSIX PTY transport.
 
@@ -10,16 +10,18 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ps2_slip::bridge::{Bridge, BridgeConfig};
-use ps2_slip::icmp::{build_icmp_echo, IcmpEcho, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST};
-use ps2_slip::ip::{build_ipv4_packet, Ipv4Packet, DEFAULT_TTL, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
-use ps2_slip::slip::{encode, SlipDecoder, END, ESC, ESC_END, ESC_ESC};
-use ps2_slip::tcp::{
+use serial_nat::bridge::{Bridge, BridgeConfig};
+use serial_nat::icmp::{build_icmp_echo, IcmpEcho, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST};
+use serial_nat::ip::{
+    build_ipv4_packet, Ipv4Packet, DEFAULT_TTL, PROTO_ICMP, PROTO_TCP, PROTO_UDP,
+};
+use serial_nat::slip::{encode, SlipDecoder, END, ESC, ESC_END, ESC_ESC};
+use serial_nat::tcp::{
     build_tcp_segment, PortForward, TcpBuildArgs, TcpSegment, FLAG_ACK, FLAG_FIN, FLAG_PSH,
     FLAG_RST, FLAG_SYN, INITIAL_RTO, MAX_BRIDGE_MSS,
 };
-use ps2_slip::transport::{SerialPort, SerialTxQueue};
-use ps2_slip::udp::{build_udp_packet, UdpDatagram};
+use serial_nat::transport::{SerialPort, SerialTxQueue};
+use serial_nat::udp::{build_udp_packet, UdpDatagram};
 
 const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);

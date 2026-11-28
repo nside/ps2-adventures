@@ -89,4 +89,4 @@ echo "  TRAIN86                        (live on-device 8086 neural trainer + MCG
 echo "  RAYCAST                        (Wolf3D-style textured MCGA raycaster)"
 echo "  MANDEL                         (interactive Mandelbrot & Julia explorer)"
 echo "  FIRE / SNAKE / CHIP8 / SYSINFO"
-echo "  IMGBOOT C:\\ELKS\\ELKS.IMG /LOCK (boot ELKS Linux-8086; then run ps2-slip on Mac)"
+echo "  IMGBOOT C:\\ELKS\\ELKS.IMG /LOCK (boot ELKS Linux-8086; then run serial-nat on Mac)"

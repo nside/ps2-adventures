@@ -1,4 +1,4 @@
-//! `ps2-slip`: Zero-sudo userspace RFC 1055 SLIP & RFC 1661/1662/1332 PPP
+//! `serial-nat`: Zero-sudo userspace RFC 1055 SLIP & RFC 1661/1662/1332 PPP
 //! IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge for macOS and Linux.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -8,10 +8,10 @@ use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ps2_slip::bridge::{Bridge, BridgeConfig, LinkMode};
-use ps2_slip::tcp::PortForward;
-use ps2_slip::transport::{SerialPort, SerialTxQueue};
-use ps2_slip::udp::DNS_PORT;
+use serial_nat::bridge::{Bridge, BridgeConfig, LinkMode};
+use serial_nat::tcp::PortForward;
+use serial_nat::transport::{SerialPort, SerialTxQueue};
+use serial_nat::udp::DNS_PORT;
 
 const DEFAULT_EMU_PTY: &str = "build/emu/com1";
 const DEFAULT_SLIP_MTU: usize = 1024;
@@ -20,10 +20,10 @@ const DEFAULT_TX_GAP_US: u64 = 1500;
 const POLL_TICK_MS: libc::c_int = 5;
 
 const USAGE: &str = "\
-ps2-slip: Userspace RFC 1055 SLIP & RFC 1661 PPP IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge
+serial-nat: Userspace RFC 1055 SLIP & RFC 1661 PPP IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge
 
 usage:
-  ps2-slip [--emulator | --port PATH] [--slip | --ppp] [--baud 38400]
+  serial-nat [--emulator | --port PATH] [--slip | --ppp] [--baud 38400]
            [--guest-ip 10.0.2.15] [--gateway-ip 10.0.2.2]
            [--forward HOST_PORT:GUEST_PORT]... [-L HOST_PORT:GUEST_PORT]...
            [--dns 8.8.8.8] [--mtu 1024] [--tx-gap-us 1500] [--verbose]
@@ -31,7 +31,7 @@ usage:
 options:
   --emulator                    connect to 86Box COM1 PTY (build/emu/com1)
   --emulator-pty PATH           connect to an explicit emulator PTY path
-  --port PATH                   serial device path (default: $PS2_PORT)
+  --port PATH                   serial device path (default: $SERIAL_NAT_PORT or $PS2_PORT)
   --slip                        use RFC 1055 SLIP framing (default; ELKS ktcp)
   --ppp                         use RFC 1661/1662/1332 PPP framing (DOS, Win3.1/95, Mac, Amiga, Unix)
   --baud N                      serial baud rate (default: 38400; 9600/19200/38400/57600/115200)
@@ -47,14 +47,14 @@ options:
   --help, -h                    show this help
 
 environment:
-  PS2_PORT                      default serial port when --port and --emulator are omitted
+  SERIAL_NAT_PORT               default serial port when --port and --emulator are omitted (fallback: PS2_PORT)
 
 examples:
   # ELKS v0.9.2 (SLIP):
   #   Guest: ktcp -b -p slip -s 38400 -l /dev/ttyS0 10.0.2.15 10.0.2.2 255.255.255.0
-  #   Host:  ps2-slip --emulator -L 2323:23 -L 8086:80
+  #   Host:  serial-nat --emulator -L 2323:23 -L 8086:80
   # DOS / Windows 3.1/95 / Mac / Amiga / Unix (PPP):
-  #   Host:  ps2-slip --emulator --ppp --tx-gap-us 0 -v
+  #   Host:  serial-nat --emulator --ppp --tx-gap-us 0 -v
 ";
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
@@ -79,7 +79,7 @@ fn install_signal_handlers() {
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
-    eprintln!("ps2-slip: {msg}");
+    eprintln!("serial-nat: {msg}");
     exit(1);
 }
 
@@ -268,9 +268,10 @@ fn parse_args(args: Vec<String>) -> CliOptions {
     let port_str = port_opt
         .or(emu_pty)
         .or_else(|| emulator.then(|| DEFAULT_EMU_PTY.to_string()))
+        .or_else(|| std::env::var("SERIAL_NAT_PORT").ok())
         .or_else(|| std::env::var("PS2_PORT").ok())
         .unwrap_or_else(|| {
-            fail("no serial port specified: pass --emulator, --port PATH, or set PS2_PORT")
+            fail("no serial port specified: pass --emulator, --port PATH, or set SERIAL_NAT_PORT")
         });
 
     CliOptions {
@@ -312,7 +313,7 @@ fn main() {
         LinkMode::Ppp => "PPP",
     };
     eprintln!(
-        "ps2-slip: {mode_label} bridge ready on {} ({} baud, 8N1{})",
+        "serial-nat: {mode_label} bridge ready on {} ({} baud, 8N1{})",
         opts.port_path.display(),
         opts.baud,
         if opts.tx_gap_us > 0 {
@@ -355,7 +356,7 @@ fn main() {
                 Ok(0) => break,
                 Ok(n) => bridge.feed_serial_bytes(&rx_buf[..n], now),
                 Err(e) => {
-                    eprintln!("ps2-slip: serial read error: {e}");
+                    eprintln!("serial-nat: serial read error: {e}");
                     RUNNING.store(false, Ordering::SeqCst);
                     break;
                 }
@@ -374,7 +375,7 @@ fn main() {
             tx_queue.enqueue(&out);
         }
         if let Err(e) = tx_queue.flush(&mut serial, Instant::now()) {
-            eprintln!("ps2-slip: serial write error: {e}");
+            eprintln!("serial-nat: serial write error: {e}");
             break;
         }
 
@@ -412,7 +413,7 @@ fn main() {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            eprintln!("ps2-slip: poll error: {err}");
+            eprintln!("serial-nat: poll error: {err}");
             break;
         }
 
@@ -421,7 +422,7 @@ fn main() {
         if (srev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
             && (srev & libc::POLLIN) == 0
         {
-            eprintln!("ps2-slip: serial peer disconnected");
+            eprintln!("serial-nat: serial peer disconnected");
             break;
         }
 
@@ -445,7 +446,7 @@ fn main() {
     if let Some(ppp) = bridge.ppp() {
         let st = ppp.stats();
         eprintln!(
-            "ps2-slip: stopped (mode=ppp, lcp={:?}, ipcp={:?}, rx_frames={}, tx_frames={}, ipv4_rx={}, ipv4_tx={}, bad_fcs={}, icmp_replies={}, bad_ip={})",
+            "serial-nat: stopped (mode=ppp, lcp={:?}, ipcp={:?}, rx_frames={}, tx_frames={}, ipv4_rx={}, ipv4_tx={}, bad_fcs={}, icmp_replies={}, bad_ip={})",
             ppp.lcp_state(),
             ppp.ipcp_state(),
             st.frames_rx,
@@ -458,7 +459,7 @@ fn main() {
         );
     } else {
         eprintln!(
-            "ps2-slip: stopped (rx_frames={}, tx_frames={}, icmp_replies={}, bad_ip={})",
+            "serial-nat: stopped (rx_frames={}, tx_frames={}, icmp_replies={}, bad_ip={})",
             bridge.stats.rx_frames,
             bridge.stats.tx_frames,
             bridge.stats.icmp_replies,

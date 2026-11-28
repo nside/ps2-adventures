@@ -36,7 +36,7 @@ Every core component is standalone with minimal or zero cross-dependencies:
 | **[`web86` + `tls86`](docs/web86.md)** (`web86/`) | **100% on-device 8086 web browser (`/bin/web`)** and standalone `#![no_std]` **TLS 1.3 + Ed25519 + streaming `gzip`** crate (`tls86`). Speaks `http://`, native 8086 **`https://` (TLS 1.3: X25519 + ChaCha20-Poly1305 + SHA-256/HKDF)**, **`gemini://` + persistent TOFU pins (`/root/.web86.pins`)**, `gopher://`, and `file://`, with DNS-over-TCP, HTML/forms/tables, far-RAM page & gzip ring buffers, `--dump`, and an 80×25 ANSI TUI | ELKS Linux-8086 (`tls86` & `browser` crates are also generic `#![no_std]` Rust) |
 | **[`ssh86`, `chat86`, `gpt`](docs/ssh86.md)** (`web86/ssh86/`, `web86/chat86/`, `wasm86/examples/elks_gpt/`) | **Native 8086 SSH-2 client (`/bin/ssh86`)** (`curve25519-sha256`, `kex-strict`, `ssh-ed25519` verify/sign + TOFU, `chacha20-poly1305@openssh.com`, password & pubkey auth, `exec` + `vt100` shell), **native 8086 HTTPS streaming AI terminal (`/bin/chat86`)** (OpenAI-compatible SSE over TLS 1.3 + multi-turn REPL), and **ELKS Mini-GPT (`/bin/gpt`)** (Q4_0/Q8_0 BPE Transformer with ELKS hardware LUT matmul) | ELKS Linux-8086 (all verified live on emulated 16-bit 8086 under Unicorn) |
 | **[`IMGBOOT.COM` v2.0](docs/imgboot.md)** (`src/imgboot.asm`) | **Universal 8086 DOS HDD-backed floppy chainloader & interactive multi-OS boot menu** (`7.5 KB`). Resolves a raw `.IMG` file on a FAT12/FAT16 hard drive, hooks `INT 13h` via a 4 KB EBDA resident shim, and boots alternate OSes (ELKS Linux, MINIX, FreeDOS, custom boot sectors) with no floppy drive or repartitioning. Supports `/MENU` + `IMGBOOT.CFG` countdown menu, `/RO`, `/LOCK`, and `/DRY` | Any 8086+ PC with DOS 2.0+ and a FAT12/FAT16 HDD |
-| **[`ps2-slip`](docs/elks-linux.md)** (`slip/`) | **Zero-`sudo` userspace SLIP (RFC 1055) + PPP (RFC 1661/1662/1332) IPv4/ICMP/UDP(DNS)/TCP NAT & port-forwarding bridge** in Rust. Connects any serial SLIP or PPP (`--ppp`) guest to the real internet and host localhost over RS-232 or an emulator PTY with no root privileges or TUN/TAP drivers | Any SLIP or PPP guest ↔ macOS / Linux host |
+| **[`serial-nat`](docs/elks-linux.md)** (`slip/`) | **Zero-`sudo` userspace SLIP (RFC 1055) + PPP (RFC 1661/1662/1332) IPv4/ICMP/UDP(DNS)/TCP NAT & port-forwarding bridge** in Rust. Connects any serial SLIP or PPP (`--ppp`) guest to the real internet and host localhost over RS-232 or an emulator PTY with no root privileges or TUN/TAP drivers | Any SLIP or PPP guest ↔ macOS / Linux host |
 | **[`MON25` + `ps2-link` + `ps2-mcp`](docs/ps2-mcp.md)** (`src/mon25.asm`, `uplink/`) | **2.4 KB resident 8086 DOS serial monitor (`MON25.COM`)**, host protocol client/CLI (`ps2-mon`), CP437/PNG screen capture, and a **22-tool MCP server (`ps2-mcp`)** (18 DOS + 4 ELKS remote-control tools) with system-file & raw-device safety gates | Any 8086/DOS or ELKS PC / 86Box over `COM1` or TCP |
 | **[`VFD25` + `ps2-vfd`](docs/ps2-vfd.md)** (`src/vfd25.asm`, `vfd/`) | **Virtual floppy drive (`A:`) over RS-232 `COM1`** — a tiny `INT 13h` TSR paired with a host daemon serving raw floppy images sector-by-sector over serial | Any DOS PC with broken or missing floppy hardware |
 
@@ -79,7 +79,7 @@ make test-elks UNICORN_PY=python3              # runs live 16-bit 8086 Unicorn s
 ### 3. Boot ELKS Linux-8086 from DOS + Connect over `COM1` (SLIP or PPP)
 
 ```sh
-make imgboot slip test-imgboot test-slip       # IMGBOOT v2.0 (8 Unicorn suites) + ps2-slip SLIP/PPP (30 tests)
+make imgboot slip test-imgboot test-slip       # IMGBOOT v2.0 (8 Unicorn suites) + serial-nat SLIP/PPP (30 tests)
 python3 scripts/prep_elks.py --input fd1440-fat.img --output build/elks/ELKS.IMG \
   --trim-demos --web build/elks/web \
   --install build/elks/ssh86:/bin/ssh86 \
@@ -87,7 +87,7 @@ python3 scripts/prep_elks.py --input fd1440-fat.img --output build/elks/ELKS.IMG
   --install build/elks/gpt:/bin/gpt
 scripts/deploy_ps2.sh --port "$PS2_PORT" --elks build/elks/ELKS.IMG
 # On DOS:   IMGBOOT C:\ELKS\ELKS.IMG /LOCK   (or IMGBOOT /MENU with IMGBOOT.CFG)
-# On host:  slip/target/release/ps2-slip --port "$PS2_PORT" -L 2323:23 -L 8086:80   (add --ppp for PPP guests)
+# On host:  slip/target/release/serial-nat --port "$PS2_PORT" -L 2323:23 -L 8086:80   (add --ppp for PPP guests)
 # On ELKS:  web https://text.npr.org/   |   ssh86 user@host   |   chat86 --once "Hello from 1987"   |   gpt -n 32
 ```
 
@@ -109,7 +109,7 @@ make emu-stop
 - **[On-Device 8086 Web Browser & TLS 1.3 (`docs/web86.md`)](docs/web86.md)** — `web86` (`/bin/web`: HTTP/1.1, TLS 1.3, Gemini, TOFU pins, Gopher, gzip, TUI) and standalone `#![no_std]` `tls86`.
 - **[Native 8086 SSH-2, HTTPS AI Terminal & ELKS Mini-GPT (`docs/ssh86.md`)](docs/ssh86.md)** — `ssh86`, `chat86`, and `/bin/gpt` running natively on ELKS Linux-8086.
 - **[Universal Floppy Chainloader (`docs/imgboot.md`)](docs/imgboot.md)** — `IMGBOOT.COM` v2.0 EBDA `INT 13h` shim, FAT12/FAT16 extent resolution, `/MENU` + `IMGBOOT.CFG`, `/RO`, `/LOCK`, `/DRY`.
-- **[ELKS Linux-8086 + SLIP/PPP Networking (`docs/elks-linux.md`)](docs/elks-linux.md)** — Customizing `ELKS.IMG` via `scripts/prep_elks.py`, booting via `IMGBOOT /LOCK`, and running `ps2-slip` (SLIP & `--ppp`) for live TCP/UDP/ICMP/DNS over `COM1`.
+- **[ELKS Linux-8086 + SLIP/PPP Networking (`docs/elks-linux.md`)](docs/elks-linux.md)** — Customizing `ELKS.IMG` via `scripts/prep_elks.py`, booting via `IMGBOOT /LOCK`, and running `serial-nat` (SLIP & `--ppp`) for live TCP/UDP/ICMP/DNS over `COM1`.
 - **[Serial Monitor & MCP Guide (`docs/ps2-mcp.md`)](docs/ps2-mcp.md)** — Using `ps2-mon` and the 22-tool `ps2-mcp` (18 DOS + 4 ELKS tools), bootstrapping `MON25.COM` via `DEBUG < COM1`, ROM/HDD backups, and protocol spec ([`docs/ps2-mcp-plan.md`](docs/ps2-mcp-plan.md)).
 - **[Virtual Floppy over Serial (`docs/ps2-vfd.md`)](docs/ps2-vfd.md)** — Serving `A:` over `COM1` with `VFD25.COM` and `ps2-vfd`.
 
@@ -121,14 +121,14 @@ make emu-stop
 |---|---|
 | `wasm86/` | Standalone `#![no_std]` Rust → 8086 compiler (`.COM`, multi-segment `.EXE`, ELKS `a.out`/medium `a.out`/OS/2 `NE`), `wasm86-sdk` (`dos`, `elks`, `crypto`, `io`, `gfx`, `far`), 13 examples (incl. DOS & ELKS Mini-GPT, `train86`, `raycast`, `mandel`, `gfx_demo`, `elks_hello`), `wasm86 run`, and Unicorn DOS/ELKS emulators (`tools/dosemu.py`, `tools/elks-emu.py`) |
 | `web86/` | On-device 8086 Internet & AI apps: `web86/tls86` (TLS 1.3 + Ed25519 + SHA-512 + streaming gzip), `web86/browser` (`#![no_std]` HTTP/Gemini/Gopher/HTML/TUI), `web86/elks-bin` (`/bin/web`), `web86/ssh86` (`/bin/ssh86`), and `web86/chat86` (`/bin/chat86`) |
-| `slip/` | Standalone zero-`sudo` userspace SLIP (RFC 1055) + PPP (RFC 1661/1662/1332) IPv4/ICMP/UDP(DNS)/TCP NAT & port-forwarding bridge (`ps2-slip`) |
+| `slip/` | Standalone zero-`sudo` userspace SLIP (RFC 1055) + PPP (RFC 1661/1662/1332) IPv4/ICMP/UDP(DNS)/TCP NAT & port-forwarding bridge (`serial-nat`) |
 | `src/imgboot.asm` | Universal 8086 DOS HDD-backed floppy chainloader & `/MENU` multi-OS boot menu (`IMGBOOT.COM` v2.0, `7.5 KB`) |
 | `src/mon25.asm` | Resident 8086 DOS serial monitor (`MON25.COM`, `2.4 KB` on disk / `8.0 KB` TSR) |
 | `src/vfd25.asm`, `vfd/` | Virtual floppy (`INT 13h` `A:`) over `COM1` TSR and `ps2-vfd` host daemon |
 | `uplink/ps2-link/`, `uplink/ps2-mcp/` | Rust DOS/ELKS protocol client, CP437/PNG screen decoder, `ps2-mon` CLI, and 22-tool `ps2-mcp` MCP server |
 | `src/demos/` | Real-mode 8086 assembly demos (`banner.asm`, `plasma.asm`) |
 | `scripts/` | `prep_elks.py`, `test_web86_elks.py`, `test_ssh86_elks.py`, `test_chat86_elks.py`, `test_imgboot.py`, `deploy_ps2.sh`, `emu.sh`, `mcp_e2e.py`, `build_hdd.py` |
-| `.github/workflows/ci.yml` | GitHub Actions CI running Rust builds/tests, `wasm86` + Unicorn DOS/ELKS suites, `ps2-slip`, `ps2-mcp`, and `IMGBOOT` checks |
+| `.github/workflows/ci.yml` | GitHub Actions CI running Rust builds/tests, `wasm86` + Unicorn DOS/ELKS suites, `serial-nat`, `ps2-mcp`, and `IMGBOOT` checks |
 | `vm/` | 86Box 8 MHz 8086 / 640 KB / 20 MB MFM replica configuration |
 
 ---
