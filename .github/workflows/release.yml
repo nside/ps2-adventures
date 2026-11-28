@@ -1,0 +1,206 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for dry-run artifacts (does not publish a GitHub Release)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-binaries:
+    name: Build host tools (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install NASM and system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm libudev-dev pkg-config
+
+      - name: Install NASM (macOS)
+        if: runner.os == 'macOS'
+        run: brew install nasm
+
+      - name: Build wasm86, serial-nat, ps2-mon, ps2-mcp, ps2-vfd
+        run: |
+          cargo build --release --manifest-path wasm86/Cargo.toml
+          cargo build --release --manifest-path slip/Cargo.toml
+          cargo build --release -p ps2-link -p ps2-mcp --manifest-path uplink/Cargo.toml
+          cargo build --release --manifest-path vfd/Cargo.toml
+
+      - name: Package host archives
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'dev' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+
+          # 1. wasm86 compiler + Unicorn harnesses
+          pkg="wasm86-${TAG}-${TARGET}"
+          mkdir -p "stage/${pkg}/tools"
+          cp wasm86/target/release/wasm86 "stage/${pkg}/"
+          cp wasm86/README.md wasm86/LICENSE-MIT wasm86/LICENSE-APACHE "stage/${pkg}/"
+          cp wasm86/tools/dosemu.py wasm86/tools/elks-emu.py "stage/${pkg}/tools/"
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+          # 2. serial-nat (zero-sudo SLIP + PPP NAT router)
+          pkg="serial-nat-${TAG}-${TARGET}"
+          mkdir -p "stage/${pkg}"
+          cp slip/target/release/serial-nat "stage/${pkg}/"
+          cp slip/README.md wasm86/LICENSE-MIT wasm86/LICENSE-APACHE "stage/${pkg}/"
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+          # 3. PS/2 host tools (ps2-mon, ps2-mcp, ps2-vfd)
+          pkg="ps2-host-tools-${TAG}-${TARGET}"
+          mkdir -p "stage/${pkg}"
+          cp uplink/target/release/ps2-mon uplink/target/release/ps2-mcp vfd/target/release/ps2-vfd "stage/${pkg}/"
+          cp docs/ps2-mcp.md docs/ps2-vfd.md wasm86/LICENSE-MIT wasm86/LICENSE-APACHE "stage/${pkg}/"
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.target }}
+          path: dist/*
+
+  retro-8086-binaries:
+    name: Build 8086 DOS & ELKS binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+
+      - name: Install NASM and zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm zip
+
+      - name: Build wasm86 compiler
+        run: cargo build --release --manifest-path wasm86/Cargo.toml
+
+      - name: Assemble 8086 DOS tools and compile Rust DOS demos
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'dev' }}
+        run: |
+          mkdir -p dist stage/dos-8086/demos
+          nasm -f bin src/imgboot.asm -o stage/dos-8086/IMGBOOT.COM
+          nasm -f bin src/mon25.asm -o stage/dos-8086/MON25.COM
+          nasm -f bin src/vfd25.asm -o stage/dos-8086/VFD25.COM
+          nasm -f bin src/demos/banner.asm -o stage/dos-8086/demos/BANNER.COM
+          nasm -f bin src/demos/plasma.asm -o stage/dos-8086/demos/PLASMA.COM
+
+          cp stage/dos-8086/IMGBOOT.COM dist/IMGBOOT.COM
+
+          for demo in hello sysinfo fire snake chip8 gpt train86 raycast mandel selftest gfx_demo; do
+            upper=$(echo "$demo" | tr 'a-z' 'A-Z')
+            wasm86/target/release/wasm86 -q "wasm86/examples/${demo}" -o "stage/dos-8086/demos/${upper}.COM"
+          done
+
+          cp docs/imgboot.md docs/ps2-mcp.md docs/ps2-vfd.md stage/dos-8086/
+          (cd stage && zip -r "../dist/dos-8086-suite-${TAG}.zip" dos-8086)
+
+      - name: Compile native 8086 ELKS Linux-8086 Internet & AI suite
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'dev' }}
+        run: |
+          mkdir -p stage/elks-8086/bin stage/elks-8086/scripts stage/elks-8086/docs
+          wasm86/target/release/wasm86 --format elks --no-mem-bounds web86/elks-bin -o stage/elks-8086/bin/web
+          wasm86/target/release/wasm86 --format elks --no-mem-bounds web86/ssh86 -o stage/elks-8086/bin/ssh86
+          wasm86/target/release/wasm86 --format elks --no-mem-bounds web86/chat86 -o stage/elks-8086/bin/chat86
+          wasm86/target/release/wasm86 --format elks wasm86/examples/elks_gpt -o stage/elks-8086/bin/gpt
+          wasm86/target/release/wasm86 --format elks wasm86/examples/elks_dash -o stage/elks-8086/bin/dash86
+          chmod +x stage/elks-8086/bin/*
+
+          cp scripts/prep_elks.py scripts/dash86_server.py stage/elks-8086/scripts/
+          cp docs/web86.md docs/ssh86.md docs/elks-linux.md stage/elks-8086/docs/
+          tar -C stage -czf "dist/elks-8086-suite-${TAG}.tar.gz" elks-8086
+
+          ls -lh stage/elks-8086/bin/ dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retro-8086
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [host-binaries, retro-8086-binaries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-staging
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > /tmp/release-notes.md <<EOF
+          ## Highlights (${TAG})
+
+          Prebuilt binaries for the **8086 / DOS / ELKS Linux-8086 Toolkit**:
+
+          - **Host tools (Linux x86_64 & macOS arm64):**
+            - \`wasm86\` — \`#![no_std]\` Rust → Intel 8086 compiler (\`.COM\`, multi-segment MZ \`.EXE\`, ELKS \`a.out\` / OS/2 \`NE\`) + Unicorn emulators
+            - \`serial-nat\` — zero-\`sudo\` userspace SLIP (RFC 1055) + PPP (RFC 1661/1662/1332) NAT & port-forwarding router with \`--auto\` framing detection
+            - \`ps2-host-tools\` — \`ps2-mon\`, 22-tool \`ps2-mcp\` (DOS + ELKS MCP server), and \`ps2-vfd\`
+          - **8086 DOS suite (\`dos-8086-suite-${TAG}.zip\` + standalone \`IMGBOOT.COM\`):**
+            - \`IMGBOOT.COM\` v2.0 (\`/MENU\`, \`/LOCK\`, \`/RO\`, \`/DRY\`), \`MON25.COM\`, \`VFD25.COM\`, and 13 DOS \`.COM\` demos (incl. Mini-GPT, \`TRAIN86\`, \`RAYCAST\`, \`MANDEL\`, \`GFX_DEMO\`)
+          - **Native 8086 ELKS Linux-8086 suite (\`elks-8086-suite-${TAG}.tar.gz\`):**
+            - \`/bin/web\` (HTTP/1.1, on-device TLS 1.3 HTTPS, Gemini + TOFU pins, Gopher, gzip, 80×25 TUI)
+            - \`/bin/ssh86\` (SSH-2 \`curve25519-sha256\`, accelerated \`ssh-ed25519\`, \`chacha20-poly1305@openssh.com\`)
+            - \`/bin/chat86\` (HTTPS TLS 1.3 OpenAI-compatible SSE streaming AI terminal)
+            - \`/bin/gpt\` (ELKS Q4_0/Q8_0 Mini-GPT Transformer)
+            - \`/bin/dash86\` (live TCP → IBM MCGA 320×200×256 telemetry dashboard + \`dash86_server.py\`)
+
+          ### Install host crates via Cargo
+          \`\`\`sh
+          cargo install wasm86 serial-nat
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-staging/* -R "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" release-staging/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "PS/2 Adventures 8086 Toolkit ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --generate-notes
+          fi

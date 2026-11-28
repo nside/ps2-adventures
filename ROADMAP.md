@@ -42,9 +42,9 @@ This roadmap tracks milestones for turning **PS/2 Adventures** from a single-mac
   - Added `--no-mem-bounds`, Balanced LPT bin packing, compact 32/64-bit runtime math/comparison helpers, call-aware dead-register/flag elimination, redundant constant-load elimination, and `inc`/`dec` idioms in `peephole.rs`.
 - [x] **Off-Hardware ELKS CI Emulator (`wasm86/tools/elks-emu.py`):**
   - Built Unicorn 8086 ELKS `INT 80h` harness supporting 32 B `a.out`, 64 B medium `a.out`, and multi-segment OS/2 `NE` with pluggable VFS & `VirtualSocket`, integrated into `wasm86` tests and `.github/workflows/ci.yml`.
-- [x] **Standalone Packaging & crates.io Publishing:**
-  - Published **`wasm86`**, **`wasm86-sdk`**, **`tls86`**, and **`serial-nat`** (`v0.1.0`) to `crates.io` (`cargo install wasm86 serial-nat`).
-  - Remaining: cut GitHub binary releases with prebuilt DOS/ELKS artifacts.
+- [x] **Standalone Packaging & Releases:**
+  - Published **`wasm86`**, **`wasm86-sdk`**, **`tls86`**, and **`serial-nat`** to `crates.io` (`cargo install wasm86 serial-nat`).
+  - Added automated GitHub Release workflow (`.github/workflows/release.yml` building Linux/macOS host tools + 8086 DOS & ELKS suites on `v*` tags) and crates.io OIDC publishing workflow (`.github/workflows/publish-crates.yml`).
 
 ---
 

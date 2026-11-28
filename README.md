@@ -1,6 +1,7 @@
 # PS/2 Adventures — Reusable 8086 / DOS / ELKS Linux Toolkit
 
 [![CI](https://github.com/nside/ps2-adventures/actions/workflows/ci.yml/badge.svg)](https://github.com/nside/ps2-adventures/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nside/ps2-adventures)](https://github.com/nside/ps2-adventures/releases)
 [![wasm86](https://img.shields.io/crates/v/wasm86?label=wasm86)](https://crates.io/crates/wasm86)
 [![wasm86-sdk](https://img.shields.io/crates/v/wasm86-sdk?label=wasm86-sdk)](https://crates.io/crates/wasm86-sdk)
 [![tls86](https://img.shields.io/crates/v/tls86?label=tls86)](https://crates.io/crates/tls86)
@@ -134,7 +135,7 @@ make emu-stop
 | `uplink/ps2-link/`, `uplink/ps2-mcp/` | Rust DOS/ELKS protocol client, CP437/PNG screen decoder, `ps2-mon` CLI, and 22-tool `ps2-mcp` MCP server |
 | `src/demos/` | Real-mode 8086 assembly demos (`banner.asm`, `plasma.asm`) |
 | `scripts/` | `prep_elks.py`, `dash86_server.py`, `test_web86_elks.py`, `test_ssh86_elks.py`, `test_chat86_elks.py`, `test_elks_dash.py`, `test_imgboot.py`, `deploy_ps2.sh`, `emu.sh`, `mcp_e2e.py`, `build_hdd.py` |
-| `.github/workflows/ci.yml` | GitHub Actions CI running Rust builds/tests, `wasm86` + Unicorn DOS/ELKS suites, `serial-nat`, `ps2-mcp`, and `IMGBOOT` checks |
+| `.github/workflows/` | GitHub Actions CI (`ci.yml`, `wasm86.yml`), automated multi-platform + 8086 DOS/ELKS binary releases (`release.yml`), and crates.io OIDC publishing (`publish-crates.yml`) |
 | `vm/` | 86Box 8 MHz 8086 / 640 KB / 20 MB MFM replica configuration |
 
 ---

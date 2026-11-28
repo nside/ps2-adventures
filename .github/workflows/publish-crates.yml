@@ -1,0 +1,78 @@
+name: publish-crates
+
+on:
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: "Crate to publish to crates.io"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - wasm86-sdk
+          - wasm86
+          - tls86
+          - serial-nat
+      auth:
+        description: "Authentication method (register workflow under crates.io Trusted Publishing for OIDC)"
+        required: true
+        default: "oidc"
+        type: choice
+        options:
+          - oidc
+          - token-secret
+      dry_run:
+        description: "Run cargo publish --dry-run instead of uploading"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish ${{ inputs.crate }} (dry_run=${{ inputs.dry_run }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Authenticate with crates.io (Trusted Publishing OIDC)
+        id: auth
+        if: ${{ !inputs.dry_run && inputs.auth == 'oidc' }}
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish selected crate(s)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ inputs.auth == 'oidc' && steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CRATE: ${{ inputs.crate }}
+        run: |
+          publish_one() {
+            manifest="$1"
+            echo "=== Publishing ${manifest} (dry_run=${DRY_RUN}) ==="
+            if [ "${DRY_RUN}" = "true" ]; then
+              cargo publish --dry-run --manifest-path "${manifest}"
+            else
+              cargo publish --manifest-path "${manifest}"
+            fi
+          }
+
+          case "${CRATE}" in
+            all)
+              publish_one wasm86/sdk/Cargo.toml
+              publish_one wasm86/compiler/Cargo.toml
+              publish_one web86/tls86/Cargo.toml
+              publish_one slip/Cargo.toml
+              ;;
+            wasm86-sdk) publish_one wasm86/sdk/Cargo.toml ;;
+            wasm86)     publish_one wasm86/compiler/Cargo.toml ;;
+            tls86)      publish_one web86/tls86/Cargo.toml ;;
+            serial-nat) publish_one slip/Cargo.toml ;;
+          esac

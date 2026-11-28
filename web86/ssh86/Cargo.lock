@@ -12,8 +12,8 @@ dependencies = [
 
 [[package]]
 name = "tls86"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "wasm86-sdk"
-version = "0.1.0"
+version = "0.1.1"
