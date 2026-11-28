@@ -4,6 +4,7 @@
 extern crate std;
 
 pub mod chacha;
+pub mod ed25519;
 pub mod gzip;
 pub mod sha256;
 pub mod tls13;

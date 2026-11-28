@@ -16,6 +16,7 @@ const INIT_STATE: [u32; 8] = [
     0x5be0_cd19,
 ];
 
+#[cfg(not(all(feature = "asm-crypto", target_arch = "wasm32")))]
 const K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -175,67 +176,78 @@ impl Sha256 {
 
     #[inline(never)]
     fn compress(&mut self, block: &[u8; BLOCK_LEN]) {
-        // Rolling 16-word message schedule keeps stack usage to 64 bytes.
-        let mut w = [0u32; 16];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        #[cfg(all(feature = "asm-crypto", target_arch = "wasm32"))]
+        {
+            #[link(wasm_import_module = "wasm86")]
+            extern "C" {
+                fn sha256_compress_asm(state_ptr: *mut u32, block_ptr: *const u8);
+            }
+            unsafe { sha256_compress_asm(self.state.as_mut_ptr(), block.as_ptr()) };
         }
-
-        let mut a = self.state[0];
-        let mut b = self.state[1];
-        let mut c = self.state[2];
-        let mut d = self.state[3];
-        let mut e = self.state[4];
-        let mut f = self.state[5];
-        let mut g = self.state[6];
-        let mut h = self.state[7];
-
-        for (i, &k) in K.iter().enumerate() {
-            if i >= 16 {
-                let w1 = w[(i + 1) & 15];
-                let w14 = w[(i + 14) & 15];
-                let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
-                let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
-                w[i & 15] = w[i & 15]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[(i + 9) & 15])
-                    .wrapping_add(s1);
+        #[cfg(not(all(feature = "asm-crypto", target_arch = "wasm32")))]
+        {
+            // Rolling 16-word message schedule keeps stack usage to 64 bytes.
+            let mut w = [0u32; 16];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    block[i * 4],
+                    block[i * 4 + 1],
+                    block[i * 4 + 2],
+                    block[i * 4 + 3],
+                ]);
             }
 
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k)
-                .wrapping_add(w[i & 15]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
+            let mut a = self.state[0];
+            let mut b = self.state[1];
+            let mut c = self.state[2];
+            let mut d = self.state[3];
+            let mut e = self.state[4];
+            let mut f = self.state[5];
+            let mut g = self.state[6];
+            let mut h = self.state[7];
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+            for (i, &k) in K.iter().enumerate() {
+                if i >= 16 {
+                    let w1 = w[(i + 1) & 15];
+                    let w14 = w[(i + 14) & 15];
+                    let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
+                    let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
+                    w[i & 15] = w[i & 15]
+                        .wrapping_add(s0)
+                        .wrapping_add(w[(i + 9) & 15])
+                        .wrapping_add(s1);
+                }
+
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(k)
+                    .wrapping_add(w[i & 15]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+
+            self.state[0] = self.state[0].wrapping_add(a);
+            self.state[1] = self.state[1].wrapping_add(b);
+            self.state[2] = self.state[2].wrapping_add(c);
+            self.state[3] = self.state[3].wrapping_add(d);
+            self.state[4] = self.state[4].wrapping_add(e);
+            self.state[5] = self.state[5].wrapping_add(f);
+            self.state[6] = self.state[6].wrapping_add(g);
+            self.state[7] = self.state[7].wrapping_add(h);
         }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
     }
 }
 

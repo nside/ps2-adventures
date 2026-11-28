@@ -1,0 +1,34 @@
+[workspace]
+
+[package]
+name = "chat86"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "100% on-device Intel 8086 native HTTPS streaming AI terminal for ELKS Linux-8086 (OpenAI-compatible SSE chat over TLS 1.3)"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["8086", "elks", "ai", "openai", "tls13", "no-std"]
+categories = ["command-line-utilities", "web-programming::http-client", "no-std"]
+
+[package.metadata.wasm86]
+stack-size = 12288
+
+[lib]
+name = "chat86"
+path = "src/lib.rs"
+
+[[bin]]
+name = "chat86"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+wasm86-sdk = { path = "../../wasm86/sdk" }
+tls86 = { path = "../tls86", features = ["asm-crypto"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

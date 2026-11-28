@@ -1,4 +1,4 @@
-//! Core SLIP <-> IPv4/ICMP/UDP/TCP bridge engine.
+//! Core SLIP / PPP <-> IPv4/ICMP/UDP/TCP bridge engine.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -6,17 +6,30 @@ use std::time::Instant;
 
 use crate::icmp::handle_icmp_request;
 use crate::ip::{build_ipv4_packet, Ipv4Packet, DEFAULT_TTL, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
+use crate::ppp::{PppConfig, PppSession, PppStats, DEFAULT_PPP_MRU};
 use crate::slip::{encode_into, SlipDecoder, DEFAULT_MAX_FRAME_LEN};
 use crate::tcp::{PortForward, TcpProxy};
 use crate::udp::{UdpProxy, DNS_PORT};
 
-/// Configuration for the userspace SLIP IPv4/ICMP/UDP/TCP bridge.
+/// Serial link framing protocol.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LinkMode {
+    /// RFC 1055 Serial Line IP (default; ELKS `ktcp -p slip` and vintage SLIP).
+    #[default]
+    Slip,
+    /// RFC 1661 / RFC 1662 / RFC 1332 Point-to-Point Protocol
+    /// (MS-DOS, Windows 3.1/95, classic Mac, Amiga, and vintage Unix).
+    Ppp,
+}
+
+/// Configuration for the userspace SLIP/PPP IPv4/ICMP/UDP/TCP bridge.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     pub guest_ip: Ipv4Addr,
     pub gateway_ip: Ipv4Addr,
     pub dns_target: SocketAddrV4,
     pub mtu: usize,
+    pub link_mode: LinkMode,
     pub forwards: Vec<PortForward>,
     pub verbose: bool,
 }
@@ -28,6 +41,7 @@ impl Default for BridgeConfig {
             gateway_ip: Ipv4Addr::new(10, 0, 2, 2),
             dns_target: SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), DNS_PORT),
             mtu: 1024,
+            link_mode: LinkMode::Slip,
             forwards: Vec::new(),
             verbose: false,
         }
@@ -43,10 +57,29 @@ pub struct BridgeStats {
     pub icmp_replies: u64,
 }
 
-/// Userspace RFC 1055 SLIP TCP/IP NAT & port-forwarding bridge engine.
+enum LinkLayer {
+    Slip(SlipDecoder),
+    Ppp(Box<PppSession>),
+}
+
+fn encode_link_ipv4(link: &mut LinkLayer, ip: &[u8], tx_out: &mut Vec<u8>, tx_frames: &mut u64) {
+    match link {
+        LinkLayer::Slip(_) => {
+            encode_into(ip, tx_out);
+            *tx_frames += 1;
+        }
+        LinkLayer::Ppp(ppp) => {
+            if ppp.encode_ipv4_into(ip, tx_out) {
+                *tx_frames = ppp.stats().frames_tx;
+            }
+        }
+    }
+}
+
+/// Userspace RFC 1055 SLIP & RFC 1661 PPP TCP/IP NAT & port-forwarding bridge engine.
 pub struct Bridge {
     config: BridgeConfig,
-    decoder: SlipDecoder,
+    link: LinkLayer,
     udp: UdpProxy,
     tcp: TcpProxy,
     next_ip_id: u16,
@@ -70,9 +103,19 @@ impl Bridge {
             config.mtu,
             config.verbose,
         );
+        let link = match config.link_mode {
+            LinkMode::Slip => LinkLayer::Slip(SlipDecoder::new(DEFAULT_MAX_FRAME_LEN)),
+            LinkMode::Ppp => LinkLayer::Ppp(Box::new(PppSession::new(PppConfig {
+                guest_ip: config.guest_ip,
+                gateway_ip: config.gateway_ip,
+                dns_ip: config.gateway_ip,
+                mru: DEFAULT_PPP_MRU,
+                verbose: config.verbose,
+            }))),
+        };
         Ok(Self {
             config,
-            decoder: SlipDecoder::new(DEFAULT_MAX_FRAME_LEN),
+            link,
             udp,
             tcp,
             next_ip_id: 1,
@@ -101,25 +144,65 @@ impl Bridge {
         self.tcp.bound_forwards()
     }
 
+    /// Returns the active PPP session when configured with `LinkMode::Ppp`.
+    pub fn ppp(&self) -> Option<&PppSession> {
+        match &self.link {
+            LinkLayer::Ppp(ppp) => Some(ppp),
+            LinkLayer::Slip(_) => None,
+        }
+    }
+
+    /// Returns PPP diagnostic counters when configured with `LinkMode::Ppp`.
+    pub fn ppp_stats(&self) -> Option<PppStats> {
+        self.ppp().map(PppSession::stats)
+    }
+
     /// Populates `pollfd` entries for all TCP listeners, active TCP streams, and UDP sockets.
     pub fn collect_poll_fds(&self, out: &mut Vec<libc::pollfd>) {
         self.tcp.collect_poll_fds(out);
         self.udp.collect_poll_fds(out);
     }
 
-    /// Feeds raw SLIP wire bytes received from the serial port or PTY.
-    pub fn feed_slip_bytes(&mut self, bytes: &[u8], now: Instant) {
-        let frames = self.decoder.push_bytes(bytes);
-        for frame in frames {
-            self.stats.rx_frames += 1;
-            self.handle_ip_frame(&frame, now);
+    /// Feeds raw wire bytes received from the serial port or PTY (SLIP or PPP).
+    pub fn feed_serial_bytes(&mut self, bytes: &[u8], now: Instant) {
+        let ipv4_packets = match &mut self.link {
+            LinkLayer::Slip(decoder) => {
+                let frames = decoder.push_bytes(bytes);
+                self.stats.rx_frames += frames.len() as u64;
+                frames
+            }
+            LinkLayer::Ppp(ppp) => {
+                let pkts = ppp.feed_bytes(bytes, now, &mut self.tx_out);
+                let pst = ppp.stats();
+                self.stats.rx_frames = pst.frames_rx;
+                self.stats.tx_frames = pst.frames_tx;
+                pkts
+            }
+        };
+        for frame in ipv4_packets {
+            self.handle_guest_ipv4(&frame, now);
         }
     }
 
-    /// Advances host-side networking: accepts inbound TCP forwards, completes
-    /// non-blocking connects, proxies TCP/UDP data, and fires TCP/UDP timers.
+    /// Backwards-compatible alias for [`Bridge::feed_serial_bytes`].
+    pub fn feed_slip_bytes(&mut self, bytes: &[u8], now: Instant) {
+        self.feed_serial_bytes(bytes, now);
+    }
+
+    /// Advances link-layer control timers (PPP LCP/IPCP) and host-side networking:
+    /// accepts inbound TCP forwards, completes non-blocking connects, proxies
+    /// TCP/UDP data, and fires TCP/UDP timers.
     pub fn poll_network(&mut self, now: Instant) {
+        if let LinkLayer::Ppp(ppp) = &mut self.link {
+            ppp.poll(now, &mut self.tx_out);
+            self.stats.tx_frames = ppp.stats().frames_tx;
+            if !ppp.is_ip_up() {
+                return;
+            }
+        }
+
         let next_ip_id = &mut self.next_ip_id;
+        let link = &mut self.link;
         let tx_out = &mut self.tx_out;
         let tx_frames = &mut self.stats.tx_frames;
 
@@ -127,20 +210,19 @@ impl Bridge {
             let id = *next_ip_id;
             *next_ip_id = next_ip_id.wrapping_add(1);
             let ip = build_ipv4_packet(src, dst, proto, id, DEFAULT_TTL, payload);
-            encode_into(&ip, tx_out);
-            *tx_frames += 1;
+            encode_link_ipv4(link, &ip, tx_out, tx_frames);
         };
 
         self.tcp.poll(now, &mut emit);
         self.udp.poll(now, &mut emit);
     }
 
-    /// Takes all queued SLIP-encoded bytes ready for serial transmission.
+    /// Takes all queued wire-encoded (SLIP or PPP) bytes ready for serial transmission.
     pub fn take_tx_bytes(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.tx_out)
     }
 
-    /// Returns true if any SLIP-encoded bytes are queued for transmission.
+    /// Returns true if any wire-encoded bytes are queued for transmission.
     pub fn has_tx_bytes(&self) -> bool {
         !self.tx_out.is_empty()
     }
@@ -149,11 +231,16 @@ impl Bridge {
         let id = self.next_ip_id;
         self.next_ip_id = self.next_ip_id.wrapping_add(1);
         let ip = build_ipv4_packet(src, dst, proto, id, DEFAULT_TTL, payload);
-        encode_into(&ip, &mut self.tx_out);
-        self.stats.tx_frames += 1;
+        encode_link_ipv4(
+            &mut self.link,
+            &ip,
+            &mut self.tx_out,
+            &mut self.stats.tx_frames,
+        );
     }
 
-    fn handle_ip_frame(&mut self, frame: &[u8], now: Instant) {
+    /// Dispatches a decoded IPv4 packet from the guest into ICMP, UDP, or TCP handling.
+    pub fn handle_guest_ipv4(&mut self, frame: &[u8], now: Instant) {
         let pkt = match Ipv4Packet::parse(frame) {
             Ok(p) => p,
             Err(e) => {
@@ -188,14 +275,14 @@ impl Bridge {
             }
             PROTO_TCP => {
                 let next_ip_id = &mut self.next_ip_id;
+                let link = &mut self.link;
                 let tx_out = &mut self.tx_out;
                 let tx_frames = &mut self.stats.tx_frames;
                 let mut emit = |src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]| {
                     let id = *next_ip_id;
                     *next_ip_id = next_ip_id.wrapping_add(1);
                     let ip = build_ipv4_packet(src, dst, proto, id, DEFAULT_TTL, payload);
-                    encode_into(&ip, tx_out);
-                    *tx_frames += 1;
+                    encode_link_ipv4(link, &ip, tx_out, tx_frames);
                 };
                 self.tcp
                     .handle_guest_tcp(pkt.src, pkt.dst, pkt.payload, now, &mut emit);

@@ -293,7 +293,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--web",
         type=Path,
         default=None,
-        help="Optional ELKS a.out binary for web86 to install as /bin/web",
+        help="Optional ELKS a.out/NE binary for web86 to install as /bin/web",
+    )
+    p.add_argument(
+        "--trim-demos",
+        action="store_true",
+        default=False,
+        help="Remove optional ELKS games/demos from /bin to free ~350 KB on a 1.44 MB floppy",
     )
     p.add_argument(
         "--install",
@@ -303,6 +309,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Copy extra host file LOCAL into image path /DEST (repeatable)",
     )
     return p.parse_args(argv)
+
+
+OPTIONAL_ELKS_DEMOS = (
+    "/bin/digger",
+    "/bin/advent",
+    "/bin/invaders",
+    "/bin/nano-x",
+    "/bin/nxcalc",
+    "/bin/nxterm",
+    "/bin/nxtetris",
+    "/bin/nxclock",
+    "/bin/nxstart",
+    "/bin/paint",
+    "/bin/ttypong",
+    "/bin/tetris",
+    "/bin/sl",
+    "/bin/basic",
+    "/bin/test_libc",
+    "/bin/kilo",
+    "/bin/edit",
+    "/bin/ttyclock",
+    "/bin/fm",
+    "/bin/sash",
+    "/bin/bc",
+    "/bin/tinyirc",
+    "/bin/disasm",
+    "/bin/matrix",
+    "/bin/play",
+    "/bin/screen",
+    "/bin/ekermit",
+    "/bin/rhello",
+)
+
+
+def trim_optional_demos(image: Path) -> int:
+    mdel_bin = find_mtool("mdel")
+    removed = 0
+    for fat_path in OPTIONAL_ELKS_DEMOS:
+        res = subprocess.run(
+            [mdel_bin, "-i", str(image), f"::{fat_path}"],
+            capture_output=True,
+        )
+        if res.returncode == 0:
+            removed += 1
+    return removed
 
 
 def write_fat_file(mcopy_bin: str, image: Path, local_path: Path, fat_path: str) -> None:
@@ -359,6 +410,10 @@ def main(argv: list[str] | None = None) -> int:
     write_fat_text(mcopy_bin, dst, "/etc/inittab", inittab_new)
     write_fat_text(mcopy_bin, dst, "/etc/rc.sys", rc_sys_new)
     write_fat_text(mcopy_bin, dst, "/var/www/index.html", index_html_new)
+
+    if args.trim_demos:
+        trimmed = trim_optional_demos(dst)
+        print(f"  Trimmed demos     : removed {trimmed} optional files from /bin")
 
     installed: list[str] = []
     if args.web is not None:

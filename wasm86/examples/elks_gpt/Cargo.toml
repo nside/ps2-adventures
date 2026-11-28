@@ -1,0 +1,11 @@
+[package]
+name = "elks_gpt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasm86-sdk.workspace = true
+
+[package.metadata.wasm86]
+stack-size = 4096

@@ -88,6 +88,12 @@ extern "C" {
     pub fn read_bytes_far(seg: i32, off: i32, dst_ptr: *mut u8, len: i32);
     /// Copies `len` bytes from `src_ptr` in linear memory into far address `seg:off`.
     pub fn write_bytes_far(seg: i32, off: i32, src_ptr: *const u8, len: i32);
+    /// Pure-8086 SHA-256 block compression (`state: [u32; 8]`, `block: [u8; 64]`).
+    pub fn sha256_compress_asm(state_ptr: *mut u32, block_ptr: *const u8);
+    /// Pure-8086 RFC 8439 ChaCha20 20-round block (`state: [u32; 16]`, `out: [u8; 64]`).
+    pub fn chacha20_block_asm(state_ptr: *const u32, out_ptr: *mut u8);
+    /// Pure-8086 GF(2^255-19) field multiply + reduce + 2x carry (`[i64; 16]`).
+    pub fn x25519_gf_mul_asm(o_ptr: *mut i64, a_ptr: *const i64, b_ptr: *const i64);
 
     // ---- ELKS Linux-8086 POSIX INT 80h imports (--format elks only) ----
 

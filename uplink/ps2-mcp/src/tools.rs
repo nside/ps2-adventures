@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use serde_json::{json, Value};
 
+use ps2_link::elks::{validate_remote_path, ElksSession, ReadWrite};
 use ps2_link::keys::{key_by_name, key_for_char};
 use ps2_link::util::{hexdump, parse_address, parse_hex, parse_number};
 use ps2_link::{cp437, Client, Error, Options, Regs, Result, SerialFd};
@@ -27,6 +28,7 @@ const DEFAULT_PROGRAM_PATH: &str = "C:\\MONRUN.COM";
 pub struct Server {
     cfg: Config,
     client: Option<Client>,
+    elks: Option<ElksSession<Box<dyn ReadWrite>>>,
 }
 
 // ---- tool catalogue ---------------------------------------------------------
@@ -207,6 +209,48 @@ pub fn definitions() -> Vec<Value> {
             }),
             &["cylinder", "head", "sector"], false, true,
         ),
+        tool(
+            "elks_connect",
+            "Connect to (or disconnect from) ELKS Linux-8086 over Telnet/TCP (default 127.0.0.1:2323 forwarded via `ps2-slip -L 2323:23`). Automatically logs in unless `user` is empty.",
+            json!({
+                "address": { "type": "string", "description": "ELKS Telnet host:port endpoint. Default 127.0.0.1:2323." },
+                "user": { "type": "string", "description": "Login username (pass empty string to skip login). Default \"root\"." },
+                "password": { "type": "string", "description": "Optional login password (ELKS root uses an empty password by default)." },
+                "timeout_seconds": { "type": "number", "description": "Connect and login timeout in seconds. Default 15." },
+                "disconnect": { "type": "boolean", "description": "If true, close the active ELKS Telnet session instead of connecting." },
+            }),
+            &[], false, false,
+        ),
+        tool(
+            "elks_exec",
+            "Execute a single shell command line on ELKS Linux-8086 and return its stdout and exact exit code.",
+            json!({
+                "command": { "type": "string", "description": "Single shell command line to execute on ELKS." },
+                "timeout_seconds": { "type": "number", "description": "How long to wait for the command to finish. Default 30." },
+            }),
+            &["command"], false, true,
+        ),
+        tool(
+            "elks_status",
+            "Query ELKS Linux-8086 system status: kernel version (uname -a), memory usage (meminfo), and network summary (ifconfig / net show).",
+            json!({
+                "timeout_seconds": { "type": "number", "description": "Timeout for status probes in seconds. Default 15." },
+            }),
+            &[], true, false,
+        ),
+        tool(
+            "elks_transfer",
+            "Read or write a file on ELKS Linux-8086 over the shell. Paths touching raw block/memory devices (/dev/hda*, /dev/fd*, etc.) are refused unless the server was started with --allow-raw-disk.",
+            json!({
+                "direction": { "type": "string", "enum": ["read", "write"], "description": "Transfer direction: \"read\" (ELKS -> host) or \"write\" (host -> ELKS)." },
+                "remote_path": { "type": "string", "description": "File path on ELKS (e.g. \"/tmp/hello.txt\" or \"/var/www/index.html\")." },
+                "local_path": { "type": "string", "description": "Host file path to save to (for read) or read from (for write)." },
+                "content": { "type": "string", "description": "Inline UTF-8 text to write (for write, alternative to local_path and content_base64)." },
+                "content_base64": { "type": "string", "description": "Inline base64-encoded bytes to write (for write, alternative to local_path and content)." },
+                "timeout_seconds": { "type": "number", "description": "Per-operation timeout in seconds. Default 30." },
+            }),
+            &["direction", "remote_path"], false, true,
+        ),
     ]
 }
 
@@ -377,7 +421,12 @@ fn timestamp() -> String {
 
 impl Server {
     pub fn new(cfg: Config) -> Server {
-        Server { cfg, client: None }
+        Server { cfg, client: None, elks: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_elks_session(&mut self, session: ElksSession<Box<dyn ReadWrite>>) {
+        self.elks = Some(session);
     }
 
     fn client(&mut self) -> Result<&mut Client> {
@@ -394,11 +443,32 @@ impl Server {
         Ok(self.client.as_mut().expect("just connected"))
     }
 
+    fn elks_session(&mut self, wait: Duration) -> Result<&mut ElksSession<Box<dyn ReadWrite>>> {
+        if self.elks.is_none() {
+            let addr = self.cfg.elks_addr.trim();
+            if addr.is_empty() {
+                return Err(bad("no ELKS endpoint configured; call elks_connect with an address"));
+            }
+            let mut session = ElksSession::connect_tcp(addr, wait)?
+                .with_allow_raw_devices(self.cfg.allow_raw_disk)
+                .into_boxed();
+            if !self.cfg.elks_user.is_empty() {
+                session.login_with_options(&self.cfg.elks_user, None, wait)?;
+            }
+            self.elks = Some(session);
+        }
+        Ok(self.elks.as_mut().expect("just connected"))
+    }
+
     /// Appends one line about a state-changing call to the log file.
     fn log(&self, tool: &str, args: &Value, outcome: &str) {
         let mut shown = args.clone();
         if let Some(map) = shown.as_object_mut() {
-            for (_, v) in map.iter_mut() {
+            for (k, v) in map.iter_mut() {
+                if k == "password" && v.is_string() {
+                    *v = Value::String("***".to_string());
+                    continue;
+                }
                 if let Value::String(s) = v {
                     if s.len() > 200 {
                         *v = Value::String(format!("{}... ({} chars)", &s[..s.floor_char_boundary(200)], s.len()));
@@ -417,6 +487,7 @@ impl Server {
 
     /// Runs a tool and wraps the outcome as an MCP tool result.
     pub fn call(&mut self, name: &str, args: &Value) -> Value {
+        let is_elks = name.starts_with("elks_");
         let changes_state = definitions().iter().any(|t| {
             t["name"] == name && t["annotations"]["readOnlyHint"] == false
         });
@@ -433,17 +504,26 @@ impl Server {
             Err(e) => {
                 let body = match &e {
                     Error::LinkDown(_) | Error::Io(_) => {
-                        // Start from a fresh connection next time.
-                        self.client = None;
-                        let action = if self.cfg.emulator {
-                            "The emulator is not answering. Check `scripts/emu.sh status`; \
-                             restart it with `scripts/emu.sh start` (allow about 15 seconds to boot)."
+                        if is_elks {
+                            self.elks = None;
+                            json!({
+                                "error": "link_down",
+                                "detail": e.to_string(),
+                                "action": "The ELKS Telnet session is not answering. Check that ELKS is booted and `ps2-slip -L 2323:23` is running, then call elks_connect.",
+                            })
                         } else {
-                            "The PS/2 is not answering. Ask the person at the machine to check the \
-                             serial cable, and to power-cycle it if a program has hung; MON25 /R \
-                             should then load again from AUTOEXEC.BAT."
-                        };
-                        json!({ "error": "link_down", "detail": e.to_string(), "action": action })
+                            // Start from a fresh connection next time.
+                            self.client = None;
+                            let action = if self.cfg.emulator {
+                                "The emulator is not answering. Check `scripts/emu.sh status`; \
+                                 restart it with `scripts/emu.sh start` (allow about 15 seconds to boot)."
+                            } else {
+                                "The PS/2 is not answering. Ask the person at the machine to check the \
+                                 serial cable, and to power-cycle it if a program has hung; MON25 /R \
+                                 should then load again from AUTOEXEC.BAT."
+                            };
+                            json!({ "error": "link_down", "detail": e.to_string(), "action": action })
+                        }
                     }
                     Error::Busy => json!({
                         "error": "busy",
@@ -481,6 +561,10 @@ impl Server {
             "ps2_put_file" => self.put_file(args),
             "ps2_read_sectors" => self.read_sectors(args),
             "ps2_write_sectors" => self.write_sectors(args),
+            "elks_connect" => self.elks_connect(args),
+            "elks_exec" => self.elks_exec(args),
+            "elks_status" => self.elks_status(args),
+            "elks_transfer" => self.elks_transfer(args),
             other => Err(bad(format!("unknown tool: {other}"))),
         }
     }
@@ -867,6 +951,149 @@ impl Server {
             data.len() / 512, chs.0, chs.1, chs.2
         ))])
     }
+
+    // ---- ELKS Linux-8086 tools ----------------------------------------------
+
+    fn elks_connect(&mut self, args: &Value) -> Result<Vec<Value>> {
+        if opt_bool(args, "disconnect")?.unwrap_or(false) {
+            let msg = if self.elks.take().is_some() {
+                "ELKS Telnet session disconnected"
+            } else {
+                "no active ELKS Telnet session"
+            };
+            return Ok(vec![text(msg)]);
+        }
+
+        let addr = opt_str(args, "address")?.unwrap_or(&self.cfg.elks_addr).trim().to_string();
+        if addr.is_empty() {
+            return Err(bad("address cannot be empty"));
+        }
+        let user = opt_str(args, "user")?.unwrap_or(&self.cfg.elks_user).to_string();
+        let password = opt_str(args, "password")?;
+        let wait = timeout(args, 15.0)?;
+
+        // Drop any prior session cleanly before opening a new one.
+        self.elks = None;
+        self.cfg.elks_addr = addr.clone();
+        self.cfg.elks_user = user.clone();
+
+        let mut session = ElksSession::connect_tcp(&addr, wait)?
+            .with_allow_raw_devices(self.cfg.allow_raw_disk)
+            .into_boxed();
+        if !user.is_empty() {
+            session.login_with_options(&user, password, wait)?;
+        }
+        self.elks = Some(session);
+
+        let detail = if user.is_empty() {
+            format!("connected to ELKS at {addr} (login skipped)")
+        } else {
+            format!("connected to ELKS at {addr} (logged in as {user})")
+        };
+        Ok(vec![text(detail)])
+    }
+
+    fn elks_exec(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let command = req_str(args, "command")?;
+        let wait = timeout(args, 30.0)?;
+        let started = std::time::Instant::now();
+        let res = self.elks_session(wait)?.exec(command, wait)?;
+        let elapsed = started.elapsed().as_secs_f32();
+        let body = if res.stdout.is_empty() {
+            format!("[exit_code={}, elapsed={elapsed:.1}s]", res.exit_code)
+        } else {
+            format!(
+                "{}\n\n[exit_code={}, elapsed={elapsed:.1}s]",
+                res.stdout.trim_end(),
+                res.exit_code
+            )
+        };
+        Ok(vec![text(body)])
+    }
+
+    fn elks_status(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let wait = timeout(args, 15.0)?;
+        let fallback_addr = self.cfg.elks_addr.clone();
+        let session = self.elks_session(wait)?;
+        let endpoint = session.endpoint().unwrap_or(&fallback_addr).to_string();
+        let st = session.status_with_timeout(wait)?;
+        Ok(vec![text(format!(
+            "endpoint: {endpoint}\n\
+             kernel: {}\n\n\
+             memory:\n{}\n\n\
+             network:\n{}",
+            st.uname, st.meminfo, st.network
+        ))])
+    }
+
+    fn elks_transfer(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let direction = req_str(args, "direction")?;
+        let remote_path = req_str(args, "remote_path")?;
+        let wait = timeout(args, 30.0)?;
+
+        // Enforce raw-device safety gate before touching the network or host filesystem.
+        validate_remote_path(remote_path, self.cfg.allow_raw_disk)?;
+
+        match direction {
+            "read" => {
+                let local = opt_str(args, "local_path")?;
+                let data = self.elks_session(wait)?.read_file_with_timeout(remote_path, wait)?;
+                match local {
+                    Some(path) => {
+                        std::fs::write(path, &data)
+                            .map_err(|e| bad(format!("cannot write {path}: {e}")))?;
+                        Ok(vec![text(format!(
+                            "{} bytes from {remote_path} saved to {path}",
+                            data.len()
+                        ))])
+                    }
+                    None if data.len() > 16 * 1024 => Err(bad(format!(
+                        "{remote_path} is {} bytes; give local_path to save it",
+                        data.len()
+                    ))),
+                    None => {
+                        let is_text = !data.contains(&0) && std::str::from_utf8(&data).is_ok();
+                        if is_text {
+                            let text_body = std::str::from_utf8(&data).expect("checked utf8");
+                            Ok(vec![text(format!(
+                                "{remote_path} ({} bytes):\n\n{text_body}",
+                                data.len()
+                            ))])
+                        } else {
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(&data);
+                            Ok(vec![text(format!(
+                                "{remote_path} ({} bytes, base64):\n\n{encoded}",
+                                data.len()
+                            ))])
+                        }
+                    }
+                }
+            }
+            "write" => {
+                let data = match (
+                    opt_str(args, "local_path")?,
+                    opt_str(args, "content")?,
+                    opt_str(args, "content_base64")?,
+                ) {
+                    (Some(path), None, None) => std::fs::read(path)
+                        .map_err(|e| bad(format!("cannot read {path}: {e}")))?,
+                    (None, Some(s), None) => s.as_bytes().to_vec(),
+                    (None, None, Some(b64)) => base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| bad(format!("content_base64 is not valid base64: {e}")))?,
+                    _ => {
+                        return Err(bad(
+                            "for write, give exactly one of local_path, content, or content_base64",
+                        ))
+                    }
+                };
+                self.elks_session(wait)?.write_file_with_timeout(remote_path, &data, wait)?;
+                Ok(vec![text(format!("{} bytes written to {remote_path}", data.len()))])
+            }
+            other => Err(bad(format!("direction must be \"read\" or \"write\", not {other:?}"))),
+        }
+    }
 }
 
 /// A disk image of at least 1 MB counts as a backup.
@@ -948,19 +1175,34 @@ mod tests {
         assert_eq!(registers(&json!({})).unwrap(), Regs::default());
     }
 
-    #[test]
-    fn every_tool_has_a_handler() {
-        let cfg = Config {
-            emulator: true,
+    fn test_config(emulator: bool) -> Config {
+        Config {
+            emulator,
             port: "/nonexistent/port".into(),
             baud: 115_200,
             tx_gap_us: 0,
             allow_raw_disk: false,
             allow_system_files: false,
             log: std::env::temp_dir().join("ps2-mcp-test.log"),
-            backup_dir: "backup".into(),
-        };
-        let mut server = Server::new(cfg);
+            backup_dir: "/nonexistent/backup".into(),
+            elks_addr: String::new(),
+            elks_user: "root".into(),
+        }
+    }
+
+    #[test]
+    fn catalogue_lists_all_22_tools_including_elks() {
+        let defs = definitions();
+        assert_eq!(defs.len(), 22, "expected 18 DOS + 4 ELKS tools");
+        let names: Vec<&str> = defs.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for expected in ["elks_connect", "elks_exec", "elks_status", "elks_transfer"] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn every_tool_has_a_handler() {
+        let mut server = Server::new(test_config(true));
         for t in definitions() {
             let name = t["name"].as_str().unwrap();
             let err = server.dispatch(name, &json!({})).unwrap_err();
@@ -970,17 +1212,7 @@ mod tests {
 
     #[test]
     fn gates_refuse_before_touching_the_link() {
-        let cfg = Config {
-            emulator: false,
-            port: "/nonexistent/port".into(),
-            baud: 115_200,
-            tx_gap_us: 0,
-            allow_raw_disk: false,
-            allow_system_files: false,
-            log: std::env::temp_dir().join("ps2-mcp-test.log"),
-            backup_dir: "/nonexistent/backup".into(),
-        };
-        let mut server = Server::new(cfg);
+        let mut server = Server::new(test_config(false));
         let sectors = json!({ "cylinder": 0, "head": 0, "sector": 1, "hex": "00" });
         let err = server.dispatch("ps2_write_sectors", &sectors).unwrap_err();
         assert!(err.to_string().contains("--allow-raw-disk"), "{err}");
@@ -988,6 +1220,7 @@ mod tests {
         server.cfg.allow_raw_disk = true;
         let err = server.dispatch("ps2_write_sectors", &sectors).unwrap_err();
         assert!(err.to_string().contains("no disk image"), "{err}");
+        server.cfg.allow_raw_disk = false;
 
         let put = json!({ "local_path": "/etc/hosts", "dos_path": "C:\\COMMAND.COM" });
         let err = server.dispatch("ps2_put_file", &put).unwrap_err();
@@ -996,6 +1229,30 @@ mod tests {
         let int = json!({ "interrupt": "0x21", "registers": { "ax": "0x0900" } });
         let err = server.dispatch("ps2_call_interrupt", &int).unwrap_err();
         assert!(err.to_string().contains("console I/O"), "{err}");
+
+        // ELKS raw block device transfers must be rejected before opening any socket.
+        for bad_path in ["/dev/hda", "/dev/hda1", "/tmp/../dev/hda1", "/dev/fd0"] {
+            let write_dev = json!({
+                "direction": "write",
+                "remote_path": bad_path,
+                "content": "danger",
+            });
+            let err = server.dispatch("elks_transfer", &write_dev).unwrap_err();
+            assert!(
+                err.to_string().contains("/dev/hda*"),
+                "expected raw-device refusal for {bad_path}, got: {err}"
+            );
+
+            let read_dev = json!({
+                "direction": "read",
+                "remote_path": bad_path,
+            });
+            let err = server.dispatch("elks_transfer", &read_dev).unwrap_err();
+            assert!(
+                err.to_string().contains("/dev/hda*"),
+                "expected raw-device refusal for {bad_path}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1003,5 +1260,223 @@ mod tests {
         let t = timestamp();
         assert_eq!(t.len(), 20);
         assert!(t.ends_with('Z') && t.as_bytes()[10] == b'T');
+    }
+
+    /// Minimal mock ELKS shell over `UnixStream::pair()` (zero TCP binds) to test
+    /// full MCP `elks_*` tool dispatch end-to-end inside Standard Sandbox Mode.
+    fn spawn_mcp_mock_elks() -> (
+        ElksSession<Box<dyn ReadWrite>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::collections::HashMap;
+        use std::fmt::Write as _;
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        fn unescape_octal(s: &str) -> Vec<u8> {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 3 < b.len() {
+                    if let Ok(oct) = std::str::from_utf8(&b[i + 1..i + 4]) {
+                        if let Ok(v) = u8::from_str_radix(oct, 8) {
+                            out.push(v);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                }
+                out.push(b[i]);
+                i += 1;
+            }
+            out
+        }
+
+        fn unquote(s: &str) -> String {
+            let s = s.trim();
+            s.strip_prefix('\'')
+                .and_then(|x| x.strip_suffix('\''))
+                .unwrap_or(s)
+                .replace("'\\''", "'")
+        }
+
+        let (client, mut server) = UnixStream::pair().expect("UnixStream::pair");
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set_read_timeout");
+
+        let handle = std::thread::spawn(move || {
+            let mut vfs: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut buf = [0u8; 512];
+            let mut line_buf = Vec::new();
+            let _ = server.write_all(b"ELKS 0.9.2\r\nlogin: ");
+            let mut logged_in = false;
+
+            loop {
+                let n = match server.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                line_buf.extend_from_slice(&buf[..n]);
+                while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                    let raw: Vec<u8> = line_buf.drain(..=nl).collect();
+                    let line = String::from_utf8_lossy(&raw)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
+                    if !logged_in {
+                        let _ = server.write_all(format!("{line}\r\n# ").as_bytes());
+                        logged_in = true;
+                        continue;
+                    }
+                    let _ = server.write_all(format!("{line}\r\n").as_bytes());
+                    let Some((head, tail)) = line.split_once("; ") else {
+                        continue;
+                    };
+                    let Some(begin) = head.strip_prefix("echo ") else {
+                        continue;
+                    };
+                    let Some((inner, end_part)) = tail.rsplit_once("; echo ") else {
+                        continue;
+                    };
+                    let end_prefix = end_part.strip_suffix("$?").unwrap_or(end_part);
+                    let inner = inner.trim();
+
+                    let (stdout, rc) = if inner == "uname -a" {
+                        ("ELKS elks 0.9.2 ibmpc i8086\n".to_string(), 0)
+                    } else if inner.starts_with("meminfo") {
+                        ("286K used / 190K free / 476K total\n".to_string(), 0)
+                    } else if inner.starts_with("ifconfig") {
+                        ("slip 10.0.2.15 gw 10.0.2.2\n".to_string(), 0)
+                    } else if inner == "false" {
+                        (String::new(), 1)
+                    } else if let Some(rest) = inner.strip_prefix("echo ") {
+                        (format!("{rest}\n"), 0)
+                    } else if let Some(rest) = inner.strip_prefix(": > ") {
+                        vfs.insert(unquote(rest), Vec::new());
+                        (String::new(), 0)
+                    } else if let Some(rest) = inner.strip_prefix("printf '") {
+                        if let Some((payload, target)) = rest.split_once("' >> ") {
+                            vfs.entry(unquote(target))
+                                .or_default()
+                                .extend_from_slice(&unescape_octal(payload));
+                            (String::new(), 0)
+                        } else {
+                            (String::new(), 1)
+                        }
+                    } else if let Some(rest) = inner.strip_prefix("od -An -tx1 -v ") {
+                        let target = rest.trim_end_matches("2>/dev/null").trim();
+                        match vfs.get(&unquote(target)) {
+                            Some(data) => {
+                                let mut s = String::new();
+                                for b in data {
+                                    let _ = write!(&mut s, " {b:02x}");
+                                }
+                                s.push('\n');
+                                (s, 0)
+                            }
+                            None => (String::new(), 1),
+                        }
+                    } else {
+                        (format!("sh: {inner}: not found\n"), 127)
+                    };
+
+                    let wire_out = stdout.replace('\n', "\r\n");
+                    let resp = format!("{begin}\r\n{wire_out}{end_prefix}{rc}\r\n# ");
+                    let _ = server.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut session = ElksSession::new(client)
+            .with_endpoint("mock-unix-elks")
+            .with_default_timeout(Duration::from_secs(2))
+            .into_boxed();
+        session.login("root").expect("mock login");
+        (session, handle)
+    }
+
+    #[test]
+    fn elks_tools_dispatch_end_to_end_via_mock_session() {
+        let (session, handle) = spawn_mcp_mock_elks();
+        let mut server = Server::new(test_config(true));
+        server.set_elks_session(session);
+
+        // 1. elks_status
+        let st = server.call("elks_status", &json!({}));
+        assert_eq!(st["isError"], false);
+        let st_text = st["content"][0]["text"].as_str().unwrap();
+        assert!(st_text.contains("mock-unix-elks"));
+        assert!(st_text.contains("ELKS elks 0.9.2"));
+        assert!(st_text.contains("190K free"));
+        assert!(st_text.contains("10.0.2.15"));
+
+        // 2. elks_exec (exit 0 and non-zero)
+        let ok = server.call("elks_exec", &json!({ "command": "echo hello-elks" }));
+        assert_eq!(ok["isError"], false);
+        let ok_text = ok["content"][0]["text"].as_str().unwrap();
+        assert!(ok_text.contains("hello-elks"));
+        assert!(ok_text.contains("exit_code=0"));
+
+        let fail = server.call("elks_exec", &json!({ "command": "false" }));
+        assert_eq!(fail["isError"], false);
+        assert!(fail["content"][0]["text"].as_str().unwrap().contains("exit_code=1"));
+
+        // 3. elks_transfer write + read (inline UTF-8 text)
+        let w = server.call(
+            "elks_transfer",
+            &json!({ "direction": "write", "remote_path": "/tmp/note.txt", "content": "Hello PS/2\n" }),
+        );
+        assert_eq!(w["isError"], false);
+        let r = server.call(
+            "elks_transfer",
+            &json!({ "direction": "read", "remote_path": "/tmp/note.txt" }),
+        );
+        assert_eq!(r["isError"], false);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("Hello PS/2"));
+
+        // 4. elks_transfer write + read (binary base64 + host local_path)
+        let raw_bin = vec![0x00u8, 0x01, 0x7F, 0x80, 0xFF];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bin);
+        let wb = server.call(
+            "elks_transfer",
+            &json!({ "direction": "write", "remote_path": "/tmp/bin.dat", "content_base64": b64 }),
+        );
+        assert_eq!(wb["isError"], false);
+        let rb = server.call(
+            "elks_transfer",
+            &json!({ "direction": "read", "remote_path": "/tmp/bin.dat" }),
+        );
+        assert_eq!(rb["isError"], false);
+        assert!(rb["content"][0]["text"].as_str().unwrap().contains(&b64));
+
+        let local_out =
+            std::env::temp_dir().join(format!("ps2-mcp-elks-roundtrip-{}.bin", std::process::id()));
+        let rl = server.call(
+            "elks_transfer",
+            &json!({
+                "direction": "read",
+                "remote_path": "/tmp/bin.dat",
+                "local_path": local_out.to_str().unwrap(),
+            }),
+        );
+        assert_eq!(rl["isError"], false);
+        assert_eq!(std::fs::read(&local_out).unwrap(), raw_bin);
+        let _ = std::fs::remove_file(&local_out);
+
+        // 5. elks_transfer safety gate via Server::call
+        let blocked = server.call(
+            "elks_transfer",
+            &json!({ "direction": "write", "remote_path": "/dev/hda1", "content": "x" }),
+        );
+        assert_eq!(blocked["isError"], true);
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("/dev/hda*"));
+
+        // 6. elks_connect disconnect
+        let disc = server.call("elks_connect", &json!({ "disconnect": true }));
+        assert_eq!(disc["isError"], false);
+        assert!(disc["content"][0]["text"].as_str().unwrap().contains("disconnected"));
+
+        handle.join().expect("mock ELKS thread finished cleanly");
     }
 }

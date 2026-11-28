@@ -1,20 +1,24 @@
 ; ============================================================================
-; imgboot.asm - IMGBOOT: General-Purpose DOS HDD-Backed Floppy Chainloader
+; imgboot.asm - IMGBOOT v2.0: DOS HDD-Backed Floppy Chainloader & Boot Menu
 ; Target: Intel 8086 real mode, PC-DOS 3.30+ .COM (ORG 0x0100)
 ; Machine: IBM PS/2 Model 25 (8525-004) & any IBM PC/XT/AT/PS/2 compatible
 ; ============================================================================
 ; Usage:
 ;   IMGBOOT <IMAGE_PATH> [/RO] [/LOCK] [/DRY]
+;   IMGBOOT /MENU[=<CFGFILE>] [/RO] [/LOCK] [/DRY]
 ;
 ; Options:
-;   <IMAGE_PATH>  Raw floppy image on C: (e.g. C:\ELKS\ELKS.IMG, \ELKS.IMG,
-;                 or relative ELKS.IMG resolved via DOS INT 21h AH=47h)
-;   /RO           Make virtual floppy A: (DL=00h) read-only (AH=03h, CF=1)
-;   /LOCK         Write-protect physical HDD C: (DL=80h) against direct writes
-;                 (AH=03h/05h/0Bh -> AH=03h, CF=1) while allowing mapped A: I/O
-;   /DRY          Dry-run: resolve FAT12/FAT16 extents, verify geometry and
-;                 boot signature 0xAA55, print full diagnostics, exit code 0
-;   /?            Print usage help and exit code 1
+;   <IMAGE_PATH>     Raw floppy image on C: (e.g. C:\ELKS\ELKS.IMG, \ELKS.IMG,
+;                    or relative ELKS.IMG resolved via DOS INT 21h AH=47h)
+;   /MENU[=<FILE>]   Interactive multi-OS boot menu reading IMGBOOT.CFG (or
+;                    <FILE>); also auto-launched when invoked with no image
+;                    path and IMGBOOT.CFG exists in the current directory
+;   /RO              Make virtual floppy A: (DL=00h) read-only (AH=03h, CF=1)
+;   /LOCK            Write-protect physical HDD C: (DL=80h) against direct writes
+;                    (AH=03h/05h/0Bh -> AH=03h, CF=1) while allowing mapped A: I/O
+;   /DRY             Dry-run: resolve FAT12/FAT16 extents, verify geometry and
+;                    boot signature 0xAA55, print full diagnostics, exit code 0
+;   /?               Print usage help and exit code 1
 ;
 ; Architecture:
 ;   1. Recovers immutable pre-DOS ROM BIOS INT 13h via DOS 3.30+ INT 2Fh AH=13h
@@ -34,10 +38,23 @@ CPU 8086
 ORG 0x0100
 
 ; Layout inside 4 KB resident segment (res_seg:0000..0FFF)
-RES_EXTENTS_OFF equ 0x0600      ; 256 * 6 = 1,536 bytes (0x0600..0x0BFF)
-RES_BOUNCE_OFF  equ 0x0C00      ; 512-byte DMA-safe bounce buffer (0x0C00..0x0DFF)
-MAX_EXTENTS     equ 256
-SEC_SIZE        equ 512
+RES_EXTENTS_OFF  equ 0x0600     ; 256 * 6 = 1,536 bytes (0x0600..0x0BFF)
+RES_BOUNCE_OFF   equ 0x0C00     ; 512-byte DMA-safe bounce buffer (0x0C00..0x0DFF)
+MAX_EXTENTS      equ 256
+SEC_SIZE         equ 512
+
+; Interactive boot menu limits & entry layout (128 bytes per entry in BSS)
+MAX_MENU_ENTRIES equ 8
+MENU_ENT_SIZE    equ 128
+ENT_LABEL        equ 0          ; 40 bytes (39 chars + NUL)
+ENT_PATH         equ 40         ; 80 bytes (79 chars + NUL)
+ENT_FLAGS        equ 120        ; bit0=/RO, bit1=/LOCK, bit2=/DRY
+ENT_IS_EXIT      equ 121        ; 1 if special EXIT entry
+CFG_MAX_BYTES    equ 2048
+
+FLAG_BIT_RO      equ 0x01
+FLAG_BIT_LOCK    equ 0x02
+FLAG_BIT_DRY     equ 0x04
 
 ; IBM PS/2 Model 25 confirmed ROM BIOS entry points
 ROM_SEG         equ 0xF000
@@ -58,7 +75,21 @@ entry:
 flag_ro:        db 0
 flag_lock:      db 0
 flag_dry:       db 0
+flag_menu:      db 0
 has_path:       db 0
+
+cfg_path_ptr:   dw str_default_cfg
+cfg_default:    dw 1
+cfg_timeout:    dw 0
+menu_count:     db 0
+menu_sel:       db 0
+timeout_active: db 0
+rem_secs:       dw 0
+last_tick:      dw 0
+tick_accum:     dw 0
+cfg_next_line:  dw 0
+cfg_field2:     dw 0
+cfg_field3:     dw 0
 
 rom_int13_off:  dw 0
 rom_int13_seg:  dw 0
@@ -123,9 +154,26 @@ main:
     ; Parse command line from PSP 0x0080..0x00FF
     call parse_cmdline
     jc   .show_usage
-    cmp  byte [has_path], 0
-    je   .show_usage
 
+    ; Disallow combining an explicit image path with /MENU
+    cmp  byte [flag_menu], 0
+    je   .chk_has_path
+    cmp  byte [has_path], 0
+    jne  .show_usage
+    call run_menu_mode
+    jc   .fail_exit
+    jmp  short .have_image
+
+.chk_has_path:
+    cmp  byte [has_path], 0
+    jne  .have_image
+    ; No image path and no explicit /MENU: auto-launch menu if IMGBOOT.CFG exists
+    call probe_default_cfg
+    jc   .show_usage            ; no IMGBOOT.CFG -> print usage & exit 1
+    call run_menu_with_handle
+    jc   .fail_exit
+
+.have_image:
     ; Print banner
     mov  dx, msg_banner
     call print_str
@@ -285,6 +333,8 @@ parse_cmdline:
     je   .end_sw
     cmp  al, '/'                ; adjacent switch like /RO/LOCK
     je   .end_sw
+    cmp  al, '='                ; switch value like /MENU=FILE.CFG
+    je   .end_sw
     cmp  dx, 15
     jae  .bad_arg
     call upcase_al
@@ -295,6 +345,60 @@ parse_cmdline:
 .end_sw:
     xor  al, al
     stosb
+
+    ; Check if '=' immediately follows switch name (only valid for /MENU=<file>)
+    xor  ah, ah                 ; AH=1 if '=' follows switch name
+    cmp  si, bx
+    jae  .sw_match
+    cmp  byte [si], '='
+    jne  .sw_match
+    mov  ah, 1
+    inc  si                     ; skip '='
+.sw_match:
+    ; Check /MENU first (may carry =<cfgfile>)
+    push ax
+    push si
+    mov  si, sw_buf
+    mov  di, str_sw_menu
+    call streq
+    jc   .chk_other_sw
+    pop  si
+    pop  ax
+    mov  byte [flag_menu], 1
+    test ah, ah
+    jz   .menu_sw_done
+    mov  di, cfg_path_buf
+    xor  dx, dx
+.copy_cfg:
+    cmp  si, bx
+    jae  .end_cfg
+    mov  al, [si]
+    cmp  al, 0x0D
+    je   .end_cfg
+    cmp  al, ' '
+    je   .end_cfg
+    cmp  al, 0x09
+    je   .end_cfg
+    cmp  dx, 126
+    jae  .bad_arg
+    stosb
+    inc  si
+    inc  dx
+    jmp  short .copy_cfg
+.end_cfg:
+    test dx, dx
+    jz   .bad_arg               ; empty /MENU= is invalid
+    xor  al, al
+    stosb
+    mov  word [cfg_path_ptr], cfg_path_buf
+.menu_sw_done:
+    jmp  near .next_tok
+
+.chk_other_sw:
+    pop  si
+    pop  ax
+    test ah, ah
+    jnz  .bad_arg               ; '=' is only valid on /MENU=<file>
 
     ; Match known switches: ?, RO, LOCK, DRY
     push si
@@ -1820,21 +1924,994 @@ print_hex16:
     ret
 
 ; ============================================================================
+; Interactive Multi-OS Boot Menu (/MENU, /MENU=<cfgfile>, auto IMGBOOT.CFG)
+; ============================================================================
+
+; Probe whether default IMGBOOT.CFG exists in current directory.
+; Output: CF=0 -> AX = open DOS handle; CF=1 -> not found
+probe_default_cfg:
+    mov  dx, str_default_cfg
+    mov  ax, 0x3D00             ; open read-only
+    int  0x21
+    ret
+
+; Explicit /MENU or /MENU=<cfgfile> entry point
+run_menu_mode:
+    mov  dx, [cfg_path_ptr]
+    mov  ax, 0x3D00             ; open read-only
+    int  0x21
+    jnc  run_menu_with_handle
+    mov  dx, msg_err_cfg_open
+    call print_str
+    stc
+    ret
+
+; Given open DOS file handle in AX, read config, parse, and run menu UI.
+; Returns CF=0 with raw_path + flags populated, CF=1 on error,
+; or terminates cleanly to DOS (4C00h) on ESC / EXIT entry.
+run_menu_with_handle:
+    call read_cfg_file
+    jc   .err_read
+    call parse_cfg_buf
+    jc   .err_ret
+    call menu_interact
+    clc
+    ret
+.err_read:
+    mov  dx, msg_err_cfg_read
+    call print_str
+.err_ret:
+    stc
+    ret
+
+; Read up to CFG_MAX_BYTES (2048) from handle AX into cfg_buf, NUL-terminate, close
+read_cfg_file:
+    mov  bx, ax                 ; BX = file handle
+    mov  di, cfg_buf
+    mov  cx, CFG_MAX_BYTES
+.rd_loop:
+    test cx, cx
+    jz   .rd_done
+    push cx
+    mov  dx, di
+    mov  ah, 0x3F               ; DOS read file
+    int  0x21
+    pop  cx
+    jc   .rd_err
+    test ax, ax
+    jz   .rd_done               ; EOF
+    add  di, ax
+    sub  cx, ax
+    jmp  short .rd_loop
+.rd_done:
+    mov  byte [di], 0
+    mov  ah, 0x3E               ; close handle
+    int  0x21
+    clc
+    ret
+.rd_err:
+    mov  ah, 0x3E
+    int  0x21
+    stc
+    ret
+
+; Parse NUL-terminated cfg_buf:
+;   Comments (# or ;), blank lines, DEFAULT=<n>, TIMEOUT=<secs>,
+;   and up to 8 entries of Label|Path|Flags (Flags optional).
+parse_cfg_buf:
+    mov  word [cfg_default], 1
+    mov  word [cfg_timeout], 0
+    mov  byte [menu_count], 0
+    mov  si, cfg_buf
+
+.skip_lead:
+    mov  al, [si]
+    test al, al
+    jz   .parse_done
+    cmp  al, ' '
+    je   .lead_inc
+    cmp  al, 0x09
+    je   .lead_inc
+    cmp  al, 0x0D
+    je   .lead_inc
+    cmp  al, 0x0A
+    jne  .got_line
+.lead_inc:
+    inc  si
+    jmp  short .skip_lead
+
+.got_line:
+    ; Locate line end (NUL, CR, or LF) and NUL-terminate line in place
+    mov  di, si
+.find_eol:
+    mov  al, [di]
+    test al, al
+    jz   .eol_eof
+    cmp  al, 0x0D
+    je   .eol_nl
+    cmp  al, 0x0A
+    je   .eol_nl
+    inc  di
+    jmp  short .find_eol
+.eol_eof:
+    mov  [cfg_next_line], di
+    jmp  short .trim_eol
+.eol_nl:
+    mov  byte [di], 0
+    lea  ax, [di + 1]
+    mov  [cfg_next_line], ax
+.trim_eol:
+    call trim_trailing_di
+
+    ; Ignore empty or comment (# / ;) lines
+    mov  al, [si]
+    test al, al
+    jz   .adv_mid
+    cmp  al, '#'
+    je   .adv_mid
+    cmp  al, ';'
+    je   .adv_mid
+
+    ; If line contains '|', parse as boot entry; else check KEY=VALUE directive
+    mov  di, si
+.scan_pipe:
+    mov  al, [di]
+    test al, al
+    jz   .try_directive
+    cmp  al, '|'
+    je   .parse_entry
+    inc  di
+    jmp  short .scan_pipe
+
+.adv_mid:
+    jmp  near .advance_line
+
+.try_directive:
+    mov  di, si
+.scan_eq:
+    mov  al, [di]
+    test al, al
+    jz   .adv_mid
+    cmp  al, '='
+    je   .got_eq
+    inc  di
+    jmp  short .scan_eq
+.got_eq:
+    mov  byte [di], 0
+    push di                     ; save '=' position
+    call trim_trailing_di       ; trim trailing ws from key
+    mov  di, sw_buf
+    xor  cx, cx
+.copy_key:
+    lodsb
+    test al, al
+    jz   .key_done
+    cmp  cx, 15
+    jae  .key_overflow
+    call upcase_al
+    stosb
+    inc  cx
+    jmp  short .copy_key
+.key_overflow:
+    pop  di
+    jmp  short .adv_mid
+.key_done:
+    xor  al, al
+    stosb
+    pop  si
+    inc  si                     ; SI = start of value
+.val_skip:
+    mov  al, [si]
+    cmp  al, ' '
+    je   .val_inc
+    cmp  al, 0x09
+    jne  .val_chk
+.val_inc:
+    inc  si
+    jmp  short .val_skip
+.val_chk:
+    push si
+    mov  si, sw_buf
+    mov  di, str_cfg_default
+    call streq
+    pop  si
+    jc   .chk_timeout_key
+    call parse_u16
+    jc   .adv_mid
+    mov  [cfg_default], ax
+    jmp  short .adv_mid
+.chk_timeout_key:
+    push si
+    mov  si, sw_buf
+    mov  di, str_cfg_timeout
+    call streq
+    pop  si
+    jc   .adv_mid
+    call parse_u16
+    jc   .adv_mid
+    cmp  ax, 999
+    jbe  .store_to
+    mov  ax, 999
+.store_to:
+    mov  [cfg_timeout], ax
+    jmp  short .adv_mid
+
+.parse_entry:
+    cmp  byte [menu_count], MAX_MENU_ENTRIES
+    jae  .advance_line
+
+    ; Field 1 (Label): SI..DI-1
+    mov  byte [di], 0
+    lea  ax, [di + 1]
+    mov  [cfg_field2], ax
+    call trim_trailing_di
+
+    ; Field 2 (Path): skip leading ws, scan for optional second '|'
+    push si                     ; save Field 1 ptr
+    mov  si, [cfg_field2]
+.f2_lead:
+    mov  al, [si]
+    cmp  al, ' '
+    je   .f2_inc
+    cmp  al, 0x09
+    jne  .f2_scan
+.f2_inc:
+    inc  si
+    jmp  short .f2_lead
+.f2_scan:
+    mov  [cfg_field2], si
+    mov  di, si
+.f2_pipe:
+    mov  al, [di]
+    test al, al
+    jz   .f2_no_f3
+    cmp  al, '|'
+    je   .f2_got_f3
+    inc  di
+    jmp  short .f2_pipe
+.f2_no_f3:
+    mov  [cfg_field3], di       ; points to NUL (no flags)
+    jmp  short .f2_trim
+.f2_got_f3:
+    mov  byte [di], 0
+    lea  ax, [di + 1]
+    mov  [cfg_field3], ax
+.f2_trim:
+    call trim_trailing_di
+    cmp  byte [si], 0           ; reject entry with empty Path
+    pop  si                     ; restore Field 1 ptr
+    je   .advance_line
+
+    ; Compute BX = menu_entries + menu_count * 128
+    xor  ax, ax
+    mov  al, [menu_count]
+    mov  cl, 7
+    shl  ax, cl
+    add  ax, menu_entries
+    mov  bx, ax
+
+    ; Zero-initialize 128-byte entry struct
+    push si
+    mov  di, bx
+    xor  al, al
+    mov  cx, MENU_ENT_SIZE
+    rep  stosb
+    pop  si
+
+    ; Copy Label (max 39 chars)
+    lea  di, [bx + ENT_LABEL]
+    mov  cx, 39
+    call copy_bounded_str
+
+    ; Copy Path (max 79 chars)
+    mov  si, [cfg_field2]
+    lea  di, [bx + ENT_PATH]
+    mov  cx, 79
+    call copy_bounded_str
+
+    ; Detect special EXIT path (case-insensitive)
+    lea  si, [bx + ENT_PATH]
+    mov  di, str_kw_exit
+    call streq_ci
+    jc   .not_exit_ent
+    mov  byte [bx + ENT_IS_EXIT], 1
+.not_exit_ent:
+
+    ; Parse optional Flags field (/RO, /LOCK, /DRY)
+    mov  si, [cfg_field3]
+    call parse_entry_flags
+
+    inc  byte [menu_count]
+
+.advance_line:
+    mov  si, [cfg_next_line]
+    jmp  near .skip_lead
+
+.parse_done:
+    cmp  byte [menu_count], 0
+    je   .err_empty
+    ; Clamp 1-based cfg_default into 0-based menu_sel (0..menu_count-1)
+    xor  ax, ax
+    mov  al, [menu_count]
+    mov  bx, [cfg_default]
+    cmp  bx, 1
+    jb   .def_one
+    cmp  bx, ax
+    ja   .def_one
+    dec  bl
+    mov  [menu_sel], bl
+    clc
+    ret
+.def_one:
+    mov  byte [menu_sel], 0
+    clc
+    ret
+.err_empty:
+    mov  dx, msg_err_cfg_empty
+    call print_str
+    stc
+    ret
+
+; Trim trailing spaces/tabs before DI (stopping at SI), writing NUL
+trim_trailing_di:
+.lp:
+    cmp  di, si
+    jbe  .done
+    mov  al, [di - 1]
+    cmp  al, ' '
+    je   .back
+    cmp  al, 0x09
+    jne  .done
+.back:
+    dec  di
+    mov  byte [di], 0
+    jmp  short .lp
+.done:
+    ret
+
+; Copy NUL-terminated DS:SI to ES:DI (at most CX chars), always NUL-terminating
+copy_bounded_str:
+.lp:
+    test cx, cx
+    jz   .done
+    lodsb
+    test al, al
+    jz   .done
+    stosb
+    dec  cx
+    jmp  short .lp
+.done:
+    xor  al, al
+    stosb
+    ret
+
+; Case-insensitive compare NUL-terminated DS:SI against uppercase ES:DI
+; Output: CF=0 if equal, CF=1 if different
+streq_ci:
+.lp:
+    mov  al, [si]
+    call upcase_al
+    cmp  al, [di]
+    jne  .ne
+    test al, al
+    jz   .eq
+    inc  si
+    inc  di
+    jmp  short .lp
+.eq:
+    clc
+    ret
+.ne:
+    stc
+    ret
+
+; Parse unsigned decimal integer at DS:SI -> AX (CF=0 if >= 1 digit, else CF=1)
+parse_u16:
+    push bx
+    push cx
+    push dx
+    xor  ax, ax
+    xor  cx, cx
+.lp:
+    mov  bl, [si]
+    cmp  bl, '0'
+    jb   .done
+    cmp  bl, '9'
+    ja   .done
+    mov  dx, 10
+    mul  dx
+    sub  bl, '0'
+    xor  bh, bh
+    add  ax, bx
+    inc  si
+    inc  cx
+    jmp  short .lp
+.done:
+    test cx, cx
+    jz   .err
+    pop  dx
+    pop  cx
+    pop  bx
+    clc
+    ret
+.err:
+    pop  dx
+    pop  cx
+    pop  bx
+    stc
+    ret
+
+; Parse entry flags string at DS:SI into bitmask [BX + ENT_FLAGS]
+parse_entry_flags:
+.next:
+    mov  al, [si]
+    test al, al
+    jz   .done
+    cmp  al, ' '
+    je   .skip
+    cmp  al, 0x09
+    je   .skip
+    cmp  al, '/'
+    je   .skip
+    mov  di, sw_buf
+    xor  cx, cx
+.copy:
+    mov  al, [si]
+    test al, al
+    jz   .tok_end
+    cmp  al, ' '
+    je   .tok_end
+    cmp  al, 0x09
+    je   .tok_end
+    cmp  al, '/'
+    je   .tok_end
+    inc  si
+    cmp  cx, 15
+    jae  .copy
+    call upcase_al
+    stosb
+    inc  cx
+    jmp  short .copy
+.tok_end:
+    xor  al, al
+    stosb
+    push si
+    mov  si, sw_buf
+    mov  di, str_sw_ro
+    call streq
+    jc   .chk_l
+    or   byte [bx + ENT_FLAGS], FLAG_BIT_RO
+    jmp  short .tok_done
+.chk_l:
+    mov  si, sw_buf
+    mov  di, str_sw_lock
+    call streq
+    jc   .chk_d
+    or   byte [bx + ENT_FLAGS], FLAG_BIT_LOCK
+    jmp  short .tok_done
+.chk_d:
+    mov  si, sw_buf
+    mov  di, str_sw_dry
+    call streq
+    jc   .tok_done
+    or   byte [bx + ENT_FLAGS], FLAG_BIT_DRY
+.tok_done:
+    pop  si
+    jmp  short .next
+.skip:
+    inc  si
+    jmp  short .next
+.done:
+    ret
+
+; ---- Interactive Menu Display & Keyboard/Timer Loop ----
+menu_interact:
+    mov  ax, [cfg_timeout]
+    test ax, ax
+    jz   .no_to_init
+    mov  [rem_secs], ax
+    mov  byte [timeout_active], 1
+    mov  word [tick_accum], 0
+    call read_bios_tick
+    mov  [last_tick], ax
+    jmp  short .do_draw
+.no_to_init:
+    mov  byte [timeout_active], 0
+
+.do_draw:
+    call draw_full_menu
+
+.key_loop:
+    cmp  byte [timeout_active], 0
+    je   .wait_key_block
+
+    ; Poll BIOS keyboard buffer (INT 16h AH=01h: ZF=1 if empty)
+    mov  ah, 0x01
+    int  0x16
+    jz   .poll_timer
+
+    ; Key waiting -> read via AH=00h and cancel countdown
+    xor  ah, ah
+    int  0x16
+    push ax
+    mov  byte [timeout_active], 0
+    call clear_timeout_line
+    pop  ax
+    jmp  short .handle_key
+
+.poll_timer:
+    call read_bios_tick         ; AX = [0040:006C] (18.2 Hz)
+    mov  bx, ax
+    sub  ax, [last_tick]
+    jz   .key_loop
+    mov  [last_tick], bx
+    cmp  ax, 180                ; guard midnight wrap jump
+    jbe  .add_ticks
+    mov  ax, 1
+.add_ticks:
+    add  [tick_accum], ax
+.tick_step:
+    cmp  word [tick_accum], 18
+    jb   .key_loop
+    sub  word [tick_accum], 18
+    dec  word [rem_secs]
+    jz   .select_boot           ; countdown expired -> auto-boot default
+    call draw_timeout_line
+    jmp  short .tick_step
+
+.wait_key_block:
+    xor  ah, ah                 ; BIOS INT 16h AH=00h blocking key wait
+    int  0x16
+
+.handle_key:
+    cmp  al, 0x1B               ; ESC -> clean exit to DOS (rc=0)
+    je   .exit_dos
+    cmp  al, 0x0D               ; Enter -> boot selected entry
+    je   .select_boot
+
+    ; Quick boot digits '1'..'8'
+    cmp  al, '1'
+    jb   .chk_arrows
+    cmp  al, '8'
+    ja   .chk_arrows
+    sub  al, '1'
+    cmp  al, [menu_count]
+    jae  .key_loop
+    mov  bl, [menu_sel]
+    mov  [menu_sel], al
+    cmp  bl, al
+    je   .select_boot
+    push ax
+    mov  al, bl
+    call draw_menu_row
+    pop  ax
+    call draw_menu_row
+    jmp  short .select_boot
+
+.chk_arrows:
+    cmp  ah, 0x48               ; Up arrow
+    jne  .chk_down
+    mov  al, [menu_sel]
+    mov  bl, al
+    test al, al
+    jnz  .up_dec
+    mov  al, [menu_count]
+.up_dec:
+    dec  al
+    jmp  short .move_sel
+
+.chk_down:
+    cmp  ah, 0x50               ; Down arrow
+    jne  .key_loop
+    mov  al, [menu_sel]
+    mov  bl, al
+    inc  al
+    cmp  al, [menu_count]
+    jb   .move_sel
+    xor  al, al
+
+.move_sel:
+    mov  [menu_sel], al
+    cmp  al, bl
+    je   .key_loop
+    push ax
+    mov  al, bl
+    call draw_menu_row
+    pop  ax
+    call draw_menu_row
+    call park_menu_cursor
+    jmp  near .key_loop
+
+.select_boot:
+    call park_menu_cursor
+    xor  ax, ax
+    mov  al, [menu_sel]
+    mov  cl, 7
+    shl  ax, cl
+    add  ax, menu_entries
+    mov  si, ax
+
+    ; Special EXIT path returns cleanly to DOS without touching IVT/RAM
+    cmp  byte [si + ENT_IS_EXIT], 0
+    jne  .exit_dos
+
+    ; Copy chosen path into raw_path
+    push si
+    add  si, ENT_PATH
+    mov  di, raw_path
+    mov  cx, 126
+    call copy_bounded_str
+    pop  si
+
+    ; Merge entry flags (inheriting CLI /DRY, /RO, /LOCK if passed!)
+    mov  al, [si + ENT_FLAGS]
+    test al, FLAG_BIT_RO
+    jz   .f_lock
+    mov  byte [flag_ro], 1
+.f_lock:
+    test al, FLAG_BIT_LOCK
+    jz   .f_dry
+    mov  byte [flag_lock], 1
+.f_dry:
+    test al, FLAG_BIT_DRY
+    jz   .f_done
+    mov  byte [flag_dry], 1
+.f_done:
+    mov  byte [has_path], 1
+    ret
+
+.exit_dos:
+    call park_menu_cursor
+    mov  dx, msg_menu_exit
+    call print_str
+    mov  ax, 0x4C00
+    int  0x21
+
+; Read BIOS 18.2 Hz timer tick counter low word at 0040:006C -> AX
+read_bios_tick:
+    push es
+    mov  ax, 0x0040
+    mov  es, ax
+    mov  ax, [es:0x006C]
+    pop  es
+    ret
+
+; BIOS INT 10h helpers (preserve registers across authentic 8086 BIOS calls)
+menu_set_cursor:
+    push ax
+    push bx
+    mov  ah, 0x02
+    xor  bh, bh
+    int  0x10
+    pop  bx
+    pop  ax
+    ret
+
+menu_clear_screen:
+    push ax
+    push bx
+    push cx
+    push dx
+    push bp                     ; original IBM PC BIOS INT 10h AH=06h clobbers BP
+    mov  ax, 0x0600
+    mov  bh, 0x07
+    xor  cx, cx
+    mov  dx, 0x184F
+    int  0x10
+    pop  bp
+    xor  dx, dx
+    call menu_set_cursor
+    pop  dx
+    pop  cx
+    pop  bx
+    pop  ax
+    ret
+
+; Fill 78 columns at row DH with space + attribute BL, leaving cursor at (DH, 0)
+menu_fill_row:
+    push ax
+    push bx
+    push cx
+    push dx
+    xor  dl, dl
+    call menu_set_cursor
+    mov  ax, 0x0920
+    xor  bh, bh
+    mov  cx, 78
+    int  0x10
+    pop  dx
+    pop  cx
+    pop  bx
+    pop  ax
+    ret
+
+; Park cursor cleanly on the row below the menu footer
+park_menu_cursor:
+    push dx
+    mov  dh, [menu_count]
+    add  dh, 8
+    xor  dl, dl
+    call menu_set_cursor
+    pop  dx
+    ret
+
+; Render the complete interactive boot menu
+draw_full_menu:
+    call menu_clear_screen
+
+    ; Row 0: top border
+    xor  dx, dx
+    call menu_set_cursor
+    mov  dl, '='
+    call print_bar
+
+    ; Row 1: highlighted title bar
+    mov  dh, 1
+    mov  bl, 0x70
+    call menu_fill_row
+    mov  dx, msg_menu_hdr
+    call print_str
+
+    ; Row 2: bottom border
+    mov  dx, 0x0200
+    call menu_set_cursor
+    mov  dl, '='
+    call print_bar
+
+    ; Row 3: column header
+    mov  dx, 0x0300
+    call menu_set_cursor
+    mov  dx, msg_menu_cols
+    call print_str
+
+    ; Rows 4 .. 4+menu_count-1: numbered boot entries
+    xor  cx, cx
+.ent_lp:
+    cmp  cl, [menu_count]
+    jae  .footer
+    mov  al, cl
+    call draw_menu_row
+    inc  cl
+    jmp  short .ent_lp
+
+.footer:
+    ; Row 4+menu_count+1: separator
+    mov  dh, [menu_count]
+    add  dh, 5
+    xor  dl, dl
+    call menu_set_cursor
+    mov  dl, '-'
+    call print_bar
+
+    ; Row 4+menu_count+2: key legend
+    mov  dh, [menu_count]
+    add  dh, 6
+    xor  dl, dl
+    call menu_set_cursor
+    mov  dx, msg_menu_keys1
+    call print_str
+    mov  dl, [menu_count]
+    add  dl, '0'
+    call putch
+    mov  dx, msg_menu_keys2
+    call print_str
+
+    cmp  byte [timeout_active], 0
+    je   .park
+    call draw_timeout_line
+    ret
+.park:
+    call park_menu_cursor
+    ret
+
+; Render single entry row AL (0..menu_count-1) with highlight if AL == menu_sel
+draw_menu_row:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    mov  bh, al                 ; BH = entry index
+    mov  dh, al
+    add  dh, 4                  ; DH = screen row (4..11)
+    mov  bl, 0x07
+    cmp  bh, [menu_sel]
+    jne  .attr_ok
+    mov  bl, 0x70               ; reverse video highlight
+.attr_ok:
+    call menu_fill_row
+
+    mov  dx, msg_menu_unsel
+    cmp  bh, [menu_sel]
+    jne  .pr_pfx
+    mov  dx, msg_menu_sel
+.pr_pfx:
+    call print_str
+
+    mov  dl, bh
+    add  dl, '1'
+    call putch
+    mov  dx, msg_menu_dot
+    call print_str
+
+    ; SI = menu_entries + BH * 128
+    xor  ax, ax
+    mov  al, bh
+    mov  cl, 7
+    shl  ax, cl
+    add  ax, menu_entries
+    mov  si, ax
+
+    ; Print fixed-width Label (26 chars) + "  " + fixed-width Path (28 chars)
+    push si
+    add  si, ENT_LABEL
+    mov  cx, 26
+    call print_padded
+    pop  si
+
+    mov  dl, ' '
+    call putch
+    call putch
+
+    push si
+    add  si, ENT_PATH
+    mov  cx, 28
+    call print_padded
+    pop  si
+
+    ; Print entry flags (use BL because INT 21h AH=09h clobbers AL!)
+    mov  bl, [si + ENT_FLAGS]
+    test bl, FLAG_BIT_RO
+    jz   .fl_lock
+    mov  dx, msg_opt_ro
+    call print_str
+.fl_lock:
+    test bl, FLAG_BIT_LOCK
+    jz   .fl_dry
+    mov  dx, msg_opt_lock
+    call print_str
+.fl_dry:
+    test bl, FLAG_BIT_DRY
+    jz   .fl_end
+    mov  dx, msg_opt_dry
+    call print_str
+.fl_end:
+    mov  dx, msg_crlf
+    call print_str
+
+    pop  si
+    pop  dx
+    pop  cx
+    pop  bx
+    pop  ax
+    ret
+
+; Draw / refresh countdown status line at row 4 + menu_count + 3
+draw_timeout_line:
+    push ax
+    push bx
+    push dx
+    mov  dh, [menu_count]
+    add  dh, 7
+    mov  bl, 0x07
+    call menu_fill_row
+    mov  dx, msg_menu_to1
+    call print_str
+    mov  dl, [menu_sel]
+    add  dl, '1'
+    call putch
+    mov  dx, msg_menu_to2
+    call print_str
+    mov  ax, [rem_secs]
+    call print_u16
+    mov  dx, msg_menu_to3
+    call print_str
+    call park_menu_cursor
+    pop  dx
+    pop  bx
+    pop  ax
+    ret
+
+; Clear countdown status line when cancelled by keypress
+clear_timeout_line:
+    push bx
+    push dx
+    mov  dh, [menu_count]
+    add  dh, 7
+    mov  bl, 0x07
+    call menu_fill_row
+    call park_menu_cursor
+    pop  dx
+    pop  bx
+    ret
+
+; Print at most CX chars from NUL-terminated DS:SI, space-padding to exact CX
+print_padded:
+    push ax
+    push cx
+    push dx
+    push si
+.lp:
+    test cx, cx
+    jz   .done
+    mov  al, [si]
+    test al, al
+    jz   .pad
+    mov  dl, al
+    call putch
+    inc  si
+    dec  cx
+    jmp  short .lp
+.pad:
+    mov  dl, ' '
+    call putch
+    dec  cx
+    jnz  .pad
+.done:
+    pop  si
+    pop  dx
+    pop  cx
+    pop  ax
+    ret
+
+; Print 78 copies of DL followed by CR/LF
+print_bar:
+    push cx
+    push dx
+    mov  cx, 78
+.lp:
+    call putch
+    loop .lp
+    mov  dx, msg_crlf
+    call print_str
+    pop  dx
+    pop  cx
+    ret
+
+; ============================================================================
 ; Strings & Messages
 ; ============================================================================
 str_sw_help:    db "?", 0
 str_sw_ro:      db "RO", 0
 str_sw_lock:    db "LOCK", 0
 str_sw_dry:     db "DRY", 0
+str_sw_menu:    db "MENU", 0
+str_default_cfg: db "IMGBOOT.CFG", 0
+str_cfg_default: db "DEFAULT", 0
+str_cfg_timeout: db "TIMEOUT", 0
+str_kw_exit:    db "EXIT", 0
 
 msg_banner:
-    db "IMGBOOT 1.0 - DOS HDD-Backed Floppy Chainloader", 13, 10, "$"
+    db "IMGBOOT 2.0 - DOS HDD-Backed Floppy Chainloader", 13, 10, "$"
 msg_usage:
-    db "IMGBOOT 1.0 - DOS HDD-Backed Floppy Chainloader", 13, 10
+    db "IMGBOOT 2.0 - DOS HDD-Backed Floppy Chainloader", 13, 10
     db "Usage: IMGBOOT <IMAGE_PATH> [/RO] [/LOCK] [/DRY]", 13, 10
+    db "       IMGBOOT /MENU[=<CFGFILE>] [/RO] [/LOCK] [/DRY]", 13, 10
+    db "  /MENU  Interactive multi-OS boot menu (default: IMGBOOT.CFG)", 13, 10
     db "  /RO    Write-protect virtual floppy A: (DL=00h)", 13, 10
     db "  /LOCK  Write-protect physical HDD C: (DL=80h)", 13, 10
     db "  /DRY   Resolve extents, verify image, exit to DOS", 13, 10, "$"
+
+msg_menu_hdr:
+    db "  IMGBOOT 2.0 - Multi-OS Boot Menu (IBM PS/2 & 8086 PC)", 13, 10, "$"
+msg_menu_cols:
+    db "   #  Boot Entry                  Image Path                   Flags", 13, 10, "$"
+msg_menu_keys1:
+    db "  Keys: [Up/Down] Select  [Enter] Boot  [1-$"
+msg_menu_keys2:
+    db "] Quick Boot  [ESC] Exit", 13, 10, "$"
+msg_menu_sel:   db " > $"
+msg_menu_unsel: db "   $"
+msg_menu_dot:   db ". $"
+msg_menu_to1:   db "  Auto-booting #$"
+msg_menu_to2:   db " in $"
+msg_menu_to3:   db "s (press any key to cancel)...", 13, 10, "$"
+msg_menu_exit:  db "Returning to DOS.", 13, 10, "$"
+
+msg_err_cfg_open:  db "Error: cannot open menu config file.", 13, 10, "$"
+msg_err_cfg_read:  db "Error: cannot read menu config file.", 13, 10, "$"
+msg_err_cfg_empty: db "Error: no valid boot entries in config file.", 13, 10, "$"
 
 msg_diag_img:   db "Image   : $"
 msg_lparen:     db " ($"
@@ -1889,6 +2966,9 @@ cwd_buf         equ bss_base + 2688         ; 128 bytes
 canon_path      equ bss_base + 2816         ; 256 bytes
 fat_name11      equ bss_base + 3072         ; 16 bytes
 sw_buf          equ bss_base + 3088         ; 16 bytes
+cfg_path_buf    equ bss_base + 3104         ; 128 bytes (/MENU=<cfgfile>)
+cfg_buf         equ bss_base + 3232         ; 2,050 bytes (2048 + NUL + pad)
+menu_entries    equ bss_base + 5282         ; 1,024 bytes (8 * 128 bytes)
 
 ; ============================================================================
 ; Resident 4 KB EBDA Shim (copied to res_seg:0000; all data refs use R_OFF())

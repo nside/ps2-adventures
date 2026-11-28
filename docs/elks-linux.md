@@ -24,9 +24,26 @@ This guide describes our reusable, non-destructive stack for booting native 16-b
 
 The three components are independently reusable:
 
-1. **[`IMGBOOT.COM`](imgboot.md)** (`src/imgboot.asm`): Boots any floppy image from `C:` via a 4 KB EBDA `INT 13h` shim with `/LOCK` write protection on the PC-DOS hard drive.
-2. **[`scripts/prep_elks.py`](../scripts/prep_elks.py)**: Reproducibly customizes an official ELKS FAT12 floppy image (`fd1440-fat.img`) without altering the original download.
-3. **[`ps2-slip`](../slip/)**: Standalone, zero-`sudo`, zero-external-network-crate Rust userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT & port-forwarding daemon (depends only on `std` + `libc`).
+1. **[`IMGBOOT.COM` v2.0](imgboot.md)** (`src/imgboot.asm`): Boots any floppy image from `C:` via a 4 KB EBDA `INT 13h` shim with `/LOCK` write protection and an interactive `/MENU` + `IMGBOOT.CFG` multi-OS boot menu.
+2. **[`scripts/prep_elks.py`](../scripts/prep_elks.py)**: Reproducibly customizes an official ELKS FAT12 floppy image (`fd1440-fat.img`) without altering the original download (including `DNSIP=` for TCP DNS and `--web` / `--install` to pre-install on-device Rust binaries).
+3. **[`ps2-slip`](../slip/)**: Standalone, zero-`sudo`, zero-external-network-crate Rust userspace **SLIP (RFC 1055)** and **PPP (RFC 1661/1662/1332)** IPv4/ICMP/UDP(DNS)/TCP(incl. `:53` DNS) NAT & port-forwarding daemon (depends only on `std` + `libc`).
+
+## PPP Mode (`--ppp`, RFC 1661 / RFC 1662 / RFC 1332)
+
+Pass `--ppp` to `ps2-slip` to speak standard asynchronous PPP (HDLC framing + 16-bit CCITT FCS, LCP negotiation with MRU/ACCM/Magic-Number/PFC/ACFC/Echo, IPCP IPv4 + primary/secondary DNS assignment, and Protocol-Reject) over RS-232 or emulator PTY—allowing DOS (`mTCP`/Trumpet), Windows 3.1/95, classic Mac, Amiga, or vintage Unix PPP clients to connect with zero `sudo`:
+
+```sh
+slip/target/release/ps2-slip --port "$PS2_PORT" --ppp -L 2323:23 --verbose
+```
+
+## On-Device 8086 Rust Internet & AI Suite
+
+Using [`wasm86 --format elks`](../wasm86/README.md), this repo builds four standalone `#![no_std]` Rust binaries that run 100% natively on ELKS Linux-8086:
+
+- **`/bin/web` ([`web86`](web86.md))**: Full on-device 8086 web browser (`http://`, native TLS 1.3 `https://`, `gemini://` + persistent TOFU pins, `gopher://`, `file://`, streaming `gzip`, HTML forms, 80×25 ANSI TUI).
+- **`/bin/ssh86` ([`ssh86`](ssh86.md))**: Native 8086 SSH-2 client (`curve25519-sha256`, `ssh-ed25519` host verification + TOFU, `chacha20-poly1305@openssh.com`, password & Ed25519 pubkey auth, `exec` + interactive `pty-req` shell).
+- **`/bin/chat86` (`web86/chat86/`)**: Native 8086 HTTPS streaming AI terminal (OpenAI-compatible `/v1/chat/completions` over native TLS 1.3 with live SSE token streaming and multi-turn REPL).
+- **`/bin/gpt` (`wasm86/examples/elks_gpt/`)**: Native ELKS port of the Q4_0/Q8_0 Mini-GPT Transformer using hardware-accelerated 8086 LUT matmul kernels.
 
 ## 1. Build the Components
 

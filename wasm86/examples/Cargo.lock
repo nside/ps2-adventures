@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elks_gpt"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
 name = "elks_hello"
 version = "0.1.0"
 dependencies = [
@@ -26,6 +33,13 @@ dependencies = [
 
 [[package]]
 name = "fire"
+version = "0.1.0"
+dependencies = [
+ "wasm86-sdk",
+]
+
+[[package]]
+name = "gfx_demo"
 version = "0.1.0"
 dependencies = [
  "wasm86-sdk",

@@ -1,9 +1,9 @@
 //! Compact RFC 7748 X25519 key agreement in GF(2^255 - 19) using 16-limb `i64` arithmetic.
 
-type Gf = [i64; 16];
+pub(crate) type Gf = [i64; 16];
 
-const GF_ZERO: Gf = [0; 16];
-const GF_ONE: Gf = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const GF_ZERO: Gf = [0; 16];
+pub(crate) const GF_ONE: Gf = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const A24: Gf = [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 const BASEPOINT: [u8; 32] = [
@@ -11,7 +11,7 @@ const BASEPOINT: [u8; 32] = [
 ];
 
 #[inline(never)]
-fn car25519(o: &mut Gf) {
+pub(crate) fn car25519(o: &mut Gf) {
     for i in 0..16 {
         o[i] += 1 << 16;
         let c = o[i] >> 16;
@@ -25,7 +25,7 @@ fn car25519(o: &mut Gf) {
 }
 
 #[inline(never)]
-fn sel25519(p: &mut Gf, q: &mut Gf, b: i64) {
+pub(crate) fn sel25519(p: &mut Gf, q: &mut Gf, b: i64) {
     let c = !(b - 1);
     for i in 0..16 {
         let t = c & (p[i] ^ q[i]);
@@ -35,7 +35,7 @@ fn sel25519(p: &mut Gf, q: &mut Gf, b: i64) {
 }
 
 #[inline(never)]
-fn unpack25519(u: &[u8; 32]) -> Gf {
+pub(crate) fn unpack25519(u: &[u8; 32]) -> Gf {
     let mut o = GF_ZERO;
     for i in 0..16 {
         o[i] = (u[2 * i] as i64) + ((u[2 * i + 1] as i64) << 8);
@@ -45,7 +45,7 @@ fn unpack25519(u: &[u8; 32]) -> Gf {
 }
 
 #[inline(never)]
-fn pack25519(n: &Gf) -> [u8; 32] {
+pub(crate) fn pack25519(n: &Gf) -> [u8; 32] {
     let mut t = *n;
     car25519(&mut t);
     car25519(&mut t);
@@ -71,37 +71,48 @@ fn pack25519(n: &Gf) -> [u8; 32] {
 }
 
 #[inline(never)]
-fn gf_add(o: &mut Gf, a: &Gf, b: &Gf) {
+pub(crate) fn gf_add(o: &mut Gf, a: &Gf, b: &Gf) {
     for i in 0..16 {
         o[i] = a[i] + b[i];
     }
 }
 
 #[inline(never)]
-fn gf_sub(o: &mut Gf, a: &Gf, b: &Gf) {
+pub(crate) fn gf_sub(o: &mut Gf, a: &Gf, b: &Gf) {
     for i in 0..16 {
         o[i] = a[i] - b[i];
     }
 }
 
 #[inline(never)]
-fn gf_mul(o: &mut Gf, a: &Gf, b: &Gf) {
-    let mut t = [0i64; 31];
-    for i in 0..16 {
-        for j in 0..16 {
-            t[i + j] += a[i] * b[j];
+pub(crate) fn gf_mul(o: &mut Gf, a: &Gf, b: &Gf) {
+    #[cfg(all(feature = "asm-crypto", target_arch = "wasm32"))]
+    {
+        #[link(wasm_import_module = "wasm86")]
+        extern "C" {
+            fn x25519_gf_mul_asm(o_ptr: *mut i64, a_ptr: *const i64, b_ptr: *const i64);
         }
+        unsafe { x25519_gf_mul_asm(o.as_mut_ptr(), a.as_ptr(), b.as_ptr()) };
     }
-    for i in 0..15 {
-        t[i] += 38 * t[i + 16];
+    #[cfg(not(all(feature = "asm-crypto", target_arch = "wasm32")))]
+    {
+        let mut t = [0i64; 31];
+        for i in 0..16 {
+            for j in 0..16 {
+                t[i + j] += a[i] * b[j];
+            }
+        }
+        for i in 0..15 {
+            t[i] += 38 * t[i + 16];
+        }
+        o.copy_from_slice(&t[..16]);
+        car25519(o);
+        car25519(o);
     }
-    o.copy_from_slice(&t[..16]);
-    car25519(o);
-    car25519(o);
 }
 
 #[inline(never)]
-fn inv25519(o: &mut Gf, i: &Gf) {
+pub(crate) fn inv25519(o: &mut Gf, i: &Gf) {
     let mut c = *i;
     let mut tmp = GF_ZERO;
     for a in (0..=253).rev() {

@@ -29,6 +29,11 @@ Covers:
        - Still rejects direct physical HDD DL=80h writes
   6. FAT12 partitioned disk with fragmented 360 KB image (40/2/9) crossing
      sector-straddling 12-bit FAT entry (cluster 341 at byte 511..512)!
+  7. IMGBOOT /MENU /DRY (and /MENU=<cfgfile>, no-args IMGBOOT.CFG auto-launch,
+     TIMEOUT auto-boot) parsing multi-entry IMGBOOT.CFG with comments, DEFAULT=,
+     TIMEOUT=, /LOCK, /RO, feeding Down+Enter and digit '2' via BIOS INT 16h!
+  8. IMGBOOT /MENU pressing ESC and selecting EXIT entry exits cleanly to DOS
+     with exit code 0 without hooking INT 13h or modifying memory!
 """
 
 from __future__ import annotations
@@ -79,6 +84,8 @@ ROM_IRET_OFF = 0xFF53
 
 # Synthetic Unicorn callback trap interrupts (only placed inside ROM/DOS stubs)
 TRAP_ROM_INT13 = 0xF3
+TRAP_BIOS_INT10 = 0xF4
+TRAP_BIOS_INT16 = 0xF5
 TRAP_DOS_INT21 = 0xF1
 TRAP_DOS_INT2F = 0xF2
 TRAP_GUEST_DONE = 0xF9
@@ -587,8 +594,15 @@ def run_imgboot(
     cwd: str = "",
     com_seg: int = 0x1200,
     max_insns: int = 10_000_000,
+    extra_files: dict[str, bytes] | None = None,
+    keys: list[tuple[int, int]] | None = None,
+    tick_on_poll: int = 0,
 ) -> RunResult:
     disk_buf = bytearray(hdd.data)  # mutable per-run copy
+    dos_files = dict(hdd.files)
+    if extra_files:
+        for k, v in extra_files.items():
+            dos_files[k.replace("/", "\\").upper()] = v
     uc = Uc(UC_ARCH_X86, UC_MODE_16)
     uc.mem_map(0, 1024 * 1024)
 
@@ -605,8 +619,10 @@ def run_imgboot(
     # 1. Populate BDA at 0040:0000
     #    [0040:0010] = equipment word (bit 0 = 0 initially to verify IMGBOOT sets it!)
     #    [0040:0013] = 640 KB conventional RAM
+    #    [0040:006C] = BIOS 18.2 Hz tick counter (32-bit)
     uc.mem_write(0x0410, struct.pack("<H", 0x0020))  # 80x25 color, floppy bit 0 initially clear!
     uc.mem_write(0x0413, struct.pack("<H", 640))
+    uc.mem_write(0x046C, struct.pack("<I", 0))
 
     # 2. Populate ROM stubs at F000:xxxx
     #    ROM INT 13h at F000:EC59: INT 0xF3; IRET (3 bytes)
@@ -615,16 +631,22 @@ def run_imgboot(
         uc.mem_write(phys(ROM_SEG, rom_off), bytes([0xCF]))  # IRET
 
     # 3. Populate fake DOS/TSR low-RAM hooks (simulating IBMBIO + VFD25 + MON25!)
-    #    INT 08/09/0C/10/16/1B/1C -> low-RAM TSR at 0200:0100
+    #    INT 08/09/0C/1B/1C -> low-RAM TSR at 0200:0100
+    #    INT 10h -> low-RAM stub at 0200:0110 (BIOS video trap, still < C000h!)
+    #    INT 16h -> low-RAM stub at 0200:0120 (BIOS keyboard trap, still < C000h!)
     #    INT 13h -> low-RAM VFD25 hook at 0300:0112 (MUST be bypassed via INT 2Fh!)
     #    INT 21h -> DOS at 0070:0200, INT 2Fh -> DOS at 0070:0210
     uc.mem_write(phys(0x0200, 0x0100), bytes([0xCF]))
+    uc.mem_write(phys(0x0200, 0x0110), bytes([0xCD, TRAP_BIOS_INT10, 0xCF]))
+    uc.mem_write(phys(0x0200, 0x0120), bytes([0xCD, TRAP_BIOS_INT16, 0xCF]))
     uc.mem_write(phys(0x0300, 0x0112), bytes([0xCF]))
     uc.mem_write(phys(0x0070, 0x0200), bytes([0xCD, TRAP_DOS_INT21, 0xCF]))
     uc.mem_write(phys(0x0070, 0x0210), bytes([0xCD, TRAP_DOS_INT2F, 0xCF]))
 
-    for vec in (0x08, 0x09, 0x0C, 0x10, 0x16, 0x1B, 0x1C):
+    for vec in (0x08, 0x09, 0x0C, 0x1B, 0x1C):
         write_ivt(vec, 0x0200, 0x0100)
+    write_ivt(0x10, 0x0200, 0x0110)
+    write_ivt(0x16, 0x0200, 0x0120)
     write_ivt(0x13, 0x0300, 0x0112)   # Low-RAM VFD25/IBMBIO hook!
     write_ivt(0x1E, 0x0070, 0x0300)   # Low-RAM IBMBIO DPT!
     write_ivt(0x21, 0x0070, 0x0200)
@@ -660,16 +682,24 @@ def run_imgboot(
         "next_handle": 5,
         "com1_ier": 0x01,    # MON25 leaves COM1 RX IRQ armed!
         "pic_imr": 0x00,     # IRQ4 initially unmasked!
+        "key_queue": list(keys) if keys else [],
+        "cursor": (0, 0),
     }
 
-    def set_stack_cf(carry: bool) -> None:
-        """Update CF bit in FLAGS saved on guest stack at [SS:SP+4] (before IRET)."""
+    def set_stack_flag(mask: int, set_bit: bool) -> None:
+        """Update a flag bit in FLAGS saved on guest stack at [SS:SP+4] (before IRET)."""
         ss = uc.reg_read(UC_X86_REG_SS)
         sp = uc.reg_read(UC_X86_REG_SP)
         f_addr = phys(ss, (sp + 4) & 0xFFFF)
         flags = struct.unpack("<H", bytes(uc.mem_read(f_addr, 2)))[0]
-        flags = (flags | 1) if carry else (flags & ~1)
+        flags = (flags | mask) if set_bit else (flags & ~mask)
         uc.mem_write(f_addr, struct.pack("<H", flags))
+
+    def set_stack_cf(carry: bool) -> None:
+        set_stack_flag(0x0001, carry)
+
+    def set_stack_zf(zero: bool) -> None:
+        set_stack_flag(0x0040, zero)
 
     def read_asciiz(seg: int, off: int) -> str:
         raw = bytes(uc.mem_read(phys(seg, off), 128))
@@ -767,13 +797,13 @@ def run_imgboot(
         if ah == 0x3D:  # Open file (DS:DX)
             raw = read_asciiz(uc.reg_read(UC_X86_REG_DS), uc.reg_read(UC_X86_REG_DX))
             key = resolve_dos_path(raw)
-            if key not in hdd.files:
+            if key not in dos_files:
                 uc.reg_write(UC_X86_REG_AX, 2)  # file not found
                 set_stack_cf(True)
                 return
             h = state["next_handle"]
             state["next_handle"] += 1
-            state["handles"][h] = [hdd.files[key], 0]
+            state["handles"][h] = [dos_files[key], 0]
             uc.reg_write(UC_X86_REG_AX, h)
             set_stack_cf(False)
             return
@@ -781,6 +811,24 @@ def run_imgboot(
         if ah == 0x3E:  # Close file (BX)
             h = uc.reg_read(UC_X86_REG_BX)
             state["handles"].pop(h, None)
+            set_stack_cf(False)
+            return
+
+        if ah == 0x3F:  # Read file (BX=handle, CX=count, DS:DX=buffer)
+            h = uc.reg_read(UC_X86_REG_BX)
+            if h not in state["handles"]:
+                uc.reg_write(UC_X86_REG_AX, 6)
+                set_stack_cf(True)
+                return
+            blob, pos = state["handles"][h]
+            cnt = uc.reg_read(UC_X86_REG_CX)
+            chunk = blob[pos : pos + cnt]
+            ds = uc.reg_read(UC_X86_REG_DS)
+            dx = uc.reg_read(UC_X86_REG_DX)
+            if chunk:
+                uc.mem_write(phys(ds, dx), chunk)
+            state["handles"][h][1] = pos + len(chunk)
+            uc.reg_write(UC_X86_REG_AX, len(chunk))
             set_stack_cf(False)
             return
 
@@ -838,6 +886,42 @@ def run_imgboot(
             return
         raise AssertionError(f"Unexpected INT 2Fh call: AH=0x{ah:02X}")
 
+    def handle_bios_int10() -> None:
+        ah = uc.reg_read(UC_X86_REG_AH)
+        if ah == 0x02:  # Set cursor position (DH=row, DL=col)
+            state["cursor"] = (uc.reg_read(UC_X86_REG_DH), uc.reg_read(UC_X86_REG_DL))
+            return
+        if ah == 0x06:  # Scroll / clear window
+            return
+        if ah == 0x09:  # Write char + attr at cursor
+            return
+        if ah == 0x0E:  # Teletype output
+            state["console"].append(uc.reg_read(UC_X86_REG_AL))
+            return
+        raise AssertionError(f"Unexpected BIOS INT 10h call: AH=0x{ah:02X}")
+
+    def handle_bios_int16() -> None:
+        ah = uc.reg_read(UC_X86_REG_AH)
+        q = state["key_queue"]
+        if ah == 0x00:  # Blocking read keystroke -> AH=scan, AL=ascii
+            if not q:
+                raise AssertionError("BIOS INT 16h AH=00h called with empty key queue")
+            scan, ch = q.pop(0)
+            uc.reg_write(UC_X86_REG_AX, ((scan & 0xFF) << 8) | (ch & 0xFF))
+            return
+        if ah == 0x01:  # Check keystroke -> ZF=1 if empty, ZF=0 + AX if waiting
+            if q:
+                scan, ch = q[0]
+                uc.reg_write(UC_X86_REG_AX, ((scan & 0xFF) << 8) | (ch & 0xFF))
+                set_stack_zf(False)
+            else:
+                set_stack_zf(True)
+                if tick_on_poll > 0:
+                    cur = struct.unpack("<I", bytes(uc.mem_read(0x046C, 4)))[0]
+                    uc.mem_write(0x046C, struct.pack("<I", (cur + tick_on_poll) & 0xFFFFFFFF))
+            return
+        raise AssertionError(f"Unexpected BIOS INT 16h call: AH=0x{ah:02X}")
+
     def dispatch_ivt(intno: int) -> None:
         """Emulate true 8086 real-mode software INT dispatch via IVT at 0000:0000."""
         cs = uc.reg_read(UC_X86_REG_CS)
@@ -862,6 +946,10 @@ def run_imgboot(
     def on_intr(_uc: Uc, intno: int, _ud: object) -> None:
         if intno == TRAP_ROM_INT13:
             handle_rom_int13()
+        elif intno == TRAP_BIOS_INT10:
+            handle_bios_int10()
+        elif intno == TRAP_BIOS_INT16:
+            handle_bios_int16()
         elif intno == TRAP_DOS_INT21:
             handle_dos_int21()
         elif intno == TRAP_DOS_INT2F:
@@ -869,7 +957,7 @@ def run_imgboot(
         elif intno == TRAP_GUEST_DONE:
             state["guest_done"] = True
             uc.emu_stop()
-        elif intno in (0x13, 0x21, 0x2F):
+        elif intno in (0x10, 0x13, 0x16, 0x21, 0x2F):
             dispatch_ivt(intno)
         else:
             cs = uc.reg_read(UC_X86_REG_CS)
@@ -923,6 +1011,7 @@ def run_imgboot(
 def main() -> None:
     com_bytes = build_imgboot_com()
     print(f"[BUILD] build/imgboot.com assembled cleanly ({len(com_bytes)} bytes)")
+    assert len(com_bytes) <= 8192, f"build/imgboot.com exceeds 8 KB budget ({len(com_bytes)} bytes)"
 
     guest_1440 = assemble_snippet(GUEST_BOOT_1440_ASM)
     assert len(guest_1440) == 512 and guest_1440[510:512] == b"\x55\xAA"
@@ -1075,7 +1164,148 @@ def main() -> None:
         assert buf12[i * 512 : (i + 1) * 512] == make_sector_marker(lba), f"FAT12 mismatch at LBA {lba}"
     print("PASS 6: FAT12 partitioned HDD + sector-straddling 12-bit entry (cluster 341) + 360 KB boot & read")
 
-    print("\nALL 6 TEST SUITES PASSED 100%!")
+    # ---- Test 7: IMGBOOT /MENU /DRY (Down+Enter, digit '2', /MENU=<file>, TIMEOUT, auto-detect) ----
+    menu_cfg = (
+        "# IMGBOOT v2 multi-OS boot menu\r\n"
+        "; Blank lines and both # and ; comments are ignored\n"
+        "\r\n"
+        "DEFAULT=1\r\n"
+        "TIMEOUT=0\n"
+        "\n"
+        "FreeDOS 1.3 (RO)|C:\\IMG\\FREEDOS.IMG|/RO\r\n"
+        "ELKS Linux-8086|C:\\ELKS\\TEST.IMG|/LOCK\n"
+        "PC-DOS 3.30 (Exit)|EXIT|\r\n"
+    ).encode("ascii")
+
+    # 7a: Down (48h/50h) + Enter (0Dh) picks Entry 2 (ELKS Linux-8086, /LOCK) + inherits /DRY
+    res7a = run_imgboot(
+        com_bytes,
+        "/MENU /DRY",
+        hdd16,
+        extra_files={"C:\\IMGBOOT.CFG": menu_cfg},
+        keys=[(0x50, 0x00), (0x1C, 0x0D)],
+    )
+    assert res7a.exited_dos and res7a.exit_code == 0, f"Suite 7a failed:\n{res7a.console}"
+    assert "Multi-OS Boot Menu" in res7a.console, res7a.console
+    assert "FreeDOS 1.3 (RO)" in res7a.console, res7a.console
+    assert "ELKS Linux-8086" in res7a.console, res7a.console
+    assert "PC-DOS 3.30 (Exit)" in res7a.console, res7a.console
+    assert "Image   : C:\\ELKS\\TEST.IMG (1474560 bytes, CHS 80/2/18)" in res7a.console, res7a.console
+    assert f"Extents : {hdd16.expected_extents} (first LBA {hdd16.img_first_lba}" in res7a.console, res7a.console
+    assert "Flags   : /LOCK /DRY" in res7a.console, res7a.console
+    assert "Dry run OK" in res7a.console, res7a.console
+    assert struct.unpack("<H", bytes(res7a.uc.mem_read(0x0413, 2)))[0] == 640
+
+    # 7b: Quick-boot digit '2' picks Entry 2 immediately with /LOCK + inherited /DRY
+    res7b = run_imgboot(
+        com_bytes,
+        "/MENU /DRY",
+        hdd16,
+        extra_files={"C:\\IMGBOOT.CFG": menu_cfg},
+        keys=[(0x03, ord("2"))],
+    )
+    assert res7b.exited_dos and res7b.exit_code == 0, f"Suite 7b failed:\n{res7b.console}"
+    assert "Image   : C:\\ELKS\\TEST.IMG (1474560 bytes, CHS 80/2/18)" in res7b.console, res7b.console
+    assert "Flags   : /LOCK /DRY" in res7b.console, res7b.console
+    assert "Dry run OK" in res7b.console, res7b.console
+
+    # 7c: Custom /MENU=<cfgfile> with DEFAULT=2 and TIMEOUT=2 auto-booting via BIOS 0040:006C ticks
+    custom_cfg = (
+        "; Custom config with countdown\r\n"
+        "DEFAULT=2\r\n"
+        "TIMEOUT=2\r\n"
+        "First Entry|C:\\NOPE.IMG|/RO\r\n"
+        "Auto ELKS|C:\\ELKS\\TEST.IMG|/RO /LOCK\r\n"
+    ).encode("ascii")
+    res7c = run_imgboot(
+        com_bytes,
+        r"/MENU=C:\BOOT\CUSTOM.CFG /DRY",
+        hdd16,
+        extra_files={"C:\\BOOT\\CUSTOM.CFG": custom_cfg},
+        keys=[],
+        tick_on_poll=6,
+    )
+    assert res7c.exited_dos and res7c.exit_code == 0, f"Suite 7c failed:\n{res7c.console}"
+    assert "Auto-booting #2 in 2s" in res7c.console, res7c.console
+    assert "Image   : C:\\ELKS\\TEST.IMG (1474560 bytes, CHS 80/2/18)" in res7c.console, res7c.console
+    assert "Flags   : /RO /LOCK /DRY" in res7c.console, res7c.console
+    assert "Dry run OK" in res7c.console, res7c.console
+
+    # 7d: Auto-launch menu when invoked with no filename and IMGBOOT.CFG exists in CWD (full boot!)
+    res7d = run_imgboot(
+        com_bytes,
+        "",
+        hdd16,
+        extra_files={"C:\\IMGBOOT.CFG": menu_cfg},
+        keys=[(0x48, 0x00), (0x48, 0x00), (0x1C, 0x0D)],  # Up (wraps to 3), Up (to 2), Enter -> boot!
+    )
+    assert res7d.guest_completed and not res7d.exited_dos, f"Suite 7d boot failed:\n{res7d.console}"
+    r7d = bytes(res7d.uc.mem_read(GUEST_RES_ADDR, 0x38))
+    cf_hw7d, ax_hw7d = struct.unpack_from("<hH", r7d, 0x2E)
+    assert cf_hw7d == -1 and (ax_hw7d >> 8) == 0x03, "/LOCK from IMGBOOT.CFG was not enforced on boot!"
+    print("PASS 7: /MENU /DRY (Down+Enter, digit '2', /MENU=<cfgfile> + TIMEOUT auto-boot, no-arg auto-menu boot)")
+
+    # ---- Test 8: IMGBOOT /MENU ESC and EXIT entry exit cleanly (rc=0) with zero side effects ----
+    def assert_clean_menu_exit(res: RunResult, label: str) -> None:
+        assert res.exited_dos and res.exit_code == 0, f"{label}: expected exit 0, got {res.exit_code}\n{res.console}"
+        assert not res.guest_completed, f"{label}: guest should not boot!"
+        assert "Multi-OS Boot Menu" in res.console, f"{label}: menu not rendered"
+        assert "Returning to DOS." in res.console, f"{label}: missing clean exit message"
+        # Verify INT 13h and all other IVT vectors remain completely unhooked
+        def get_ivt(v: int) -> tuple[int, int]:
+            off, seg = struct.unpack("<HH", bytes(res.uc.mem_read(v * 4, 4)))
+            return seg, off
+        assert get_ivt(0x13) == (0x0300, 0x0112), f"{label}: INT 13h was modified!"
+        assert get_ivt(0x08) == (0x0200, 0x0100), f"{label}: INT 08h was modified!"
+        assert get_ivt(0x10) == (0x0200, 0x0110), f"{label}: INT 10h was modified!"
+        assert get_ivt(0x16) == (0x0200, 0x0120), f"{label}: INT 16h was modified!"
+        assert get_ivt(0x1E) == (0x0070, 0x0300), f"{label}: INT 1Eh was modified!"
+        # Verify BDA memory size, equipment word, INT 2Fh, COM1, PIC, and HDD untouched
+        assert struct.unpack("<H", bytes(res.uc.mem_read(0x0413, 2)))[0] == 640
+        assert struct.unpack("<H", bytes(res.uc.mem_read(0x0410, 2)))[0] == 0x0020
+        assert res.dos_int2f_dos_vec == (0x0070, 0x0150)
+        assert res.dos_int2f_boot_vec == (ROM_SEG, ROM_INT13_OFF)
+        assert res.com1_ier == 0x01 and res.pic_imr == 0x00
+        assert res.hdd == hdd16.data
+
+    # 8a: Pressing ESC exits cleanly to DOS (rc=0)
+    res8a = run_imgboot(
+        com_bytes,
+        "/MENU",
+        hdd16,
+        extra_files={"C:\\IMGBOOT.CFG": menu_cfg},
+        keys=[(0x01, 0x1B)],
+    )
+    assert_clean_menu_exit(res8a, "Suite 8a (ESC)")
+
+    # 8b: Selecting EXIT entry via digit '3' exits cleanly to DOS (rc=0)
+    res8b = run_imgboot(
+        com_bytes,
+        "/MENU",
+        hdd16,
+        extra_files={"C:\\IMGBOOT.CFG": menu_cfg},
+        keys=[(0x04, ord("3"))],
+    )
+    assert_clean_menu_exit(res8b, "Suite 8b (EXIT digit '3')")
+
+    # 8c: Selecting EXIT entry via Down+Down+Enter exits cleanly to DOS (rc=0)
+    res8c = run_imgboot(
+        com_bytes,
+        "/MENU",
+        hdd16,
+        extra_files={"C:\\IMGBOOT.CFG": menu_cfg},
+        keys=[(0x50, 0x00), (0x50, 0x00), (0x1C, 0x0D)],
+    )
+    assert_clean_menu_exit(res8c, "Suite 8c (EXIT Down+Down+Enter)")
+
+    # 8d: Explicit /MENU=<missing> exits cleanly with error code 1 and no hooks
+    res8d = run_imgboot(com_bytes, "/MENU=MISSING.CFG", hdd16)
+    assert res8d.exited_dos and res8d.exit_code == 1
+    assert "cannot open menu config" in res8d.console
+    assert struct.unpack("<HH", bytes(res8d.uc.mem_read(0x13 * 4, 4))) == (0x0112, 0x0300)
+    print("PASS 8: /MENU ESC & EXIT entries exit cleanly (rc=0, INT 13h/IVT/BDA/HDD untouched) + missing cfg error")
+
+    print("\nALL 8 TEST SUITES PASSED 100%!")
 
 
 if __name__ == "__main__":

@@ -48,8 +48,12 @@ fn verify_mz_header(path: &Path) {
     let header_paras = u16::from_le_bytes([bytes[8], bytes[9]]);
     let expected_len = if last_page == 0 { pages * 512 } else { (pages - 1) * 512 + last_page };
     assert_eq!(expected_len, bytes.len(), "MZ header size mismatch for {}", path.display());
-    assert_eq!(reloc_count, 0);
-    assert_eq!(header_paras, 2);
+    if reloc_count == 0 {
+        assert_eq!(header_paras, 2);
+    } else {
+        assert!(reloc_count >= 2, "unexpected reloc_count={reloc_count}");
+        assert_eq!(header_paras, (28 + reloc_count * 4).div_ceil(16));
+    }
 }
 
 const LARGE_EXE_DATA_LEN: usize = 56_320;
@@ -952,4 +956,273 @@ fn emulated_train86() {
         outputs.push(body);
     }
     assert_eq!(outputs[0], outputs[1], "optimized and unoptimized train86 builds disagree");
+}
+
+fn verify_multiseg_mz_header(path: &Path) -> u16 {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.len() >= 32, "MZ file too short: {}", bytes.len());
+    assert_eq!(&bytes[0..2], b"MZ");
+    let last_page = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+    let pages = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let reloc_count = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let header_paras = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let expected_len = if last_page == 0 { pages * 512 } else { (pages - 1) * 512 + last_page };
+    assert_eq!(expected_len, bytes.len(), "MZ header size mismatch for {}", path.display());
+    assert!(reloc_count >= 2, "expected >= 2 MZ relocations for multi-seg .EXE, got {reloc_count}");
+    assert!(header_paras >= 3, "expected header_paras >= 3, got {header_paras}");
+    reloc_count
+}
+
+fn make_multiseg_exe_source(count: u64) -> (String, u64) {
+    let mut src = String::from(
+        "#![no_std]\n#![no_main]\n\
+         #[link(wasm_import_module = \"wasm86\")]\n\
+         extern \"C\" {\n\
+         \tfn print_bytes(ptr: *const u8, len: usize);\n\
+         \tfn cmdline(ptr: *mut u8, cap: i32) -> i32;\n\
+         \tfn exit(code: i32) -> !;\n\
+         }\n\
+         #[panic_handler]\nfn p(_: &core::panic::PanicInfo) -> ! { unsafe { exit(255) } }\n",
+    );
+    for i in 0..count {
+        src.push_str(&format!(
+            "#[inline(never)]\nfn stage_{i}(mut a: u64, b: u64) -> u64 {{\n\
+             \tfor k in 0..6u64 {{\n\
+             \t\ta = a.wrapping_mul(0x0100_0000_01B3u64.wrapping_add({i} + k));\n\
+             \t\ta ^= (b.rotate_left(((k + {i}) & 31) as u32)) / ((a & 0xFF) | 3);\n\
+             \t\ta = a.wrapping_add(b ^ (a >> 7));\n\
+             \t}}\n\
+             \ta\n}}\n"
+        ));
+    }
+    src.push_str(
+        "#[no_mangle]\npub extern \"C\" fn _start() {\n\
+         \tlet mut x = core::hint::black_box(0x1234_5678_9ABC_DEF0u64);\n\
+         \tlet y = core::hint::black_box(0xFEDC_BA98_7654_3210u64);\n",
+    );
+    for i in 0..count {
+        src.push_str(&format!("\tx = stage_{i}(x, y);\n"));
+    }
+    src.push_str(
+        "\tlet hex = b\"0123456789abcdef\";\n\
+         \tlet mut msg = [0u8; 16];\n\
+         \tlet mut i = 0;\n\
+         \twhile i < 16 { msg[i] = hex[((x >> ((15 - i) * 4)) & 0xF) as usize]; i += 1; }\n\
+         \tlet mut tail = [0u8; 32];\n\
+         \tlet n = unsafe { cmdline(tail.as_mut_ptr(), tail.len() as i32) } as usize;\n\
+         \tunsafe {\n\
+         \t\tprint_bytes(msg.as_ptr(), 16);\n\
+         \t\tif n > 0 { print_bytes(tail.as_ptr(), n); }\n\
+         \t\tprint_bytes(b\"\\n\".as_ptr(), 1);\n\
+         \t}\n}\n",
+    );
+
+    let mut x = 0x1234_5678_9ABC_DEF0u64;
+    let y = 0xFEDC_BA98_7654_3210u64;
+    for i in 0..count {
+        for k in 0..6u64 {
+            x = x.wrapping_mul(0x0100_0000_01B3u64.wrapping_add(i + k));
+            x ^= (y.rotate_left(((k + i) & 31) as u32)) / ((x & 0xFF) | 3);
+            x = x.wrapping_add(y ^ (x >> 7));
+        }
+    }
+    (src, x)
+}
+
+#[test]
+fn exe_multiseg_builds_over_80k_code() {
+    let tools = Toolchain::detect();
+    let dir = out_dir("exe_multiseg_code");
+    let (src, _) = make_multiseg_exe_source(75);
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, src).unwrap();
+    let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools).unwrap();
+    let asm = wasm86::translate(&wasm, &exe_options(true)).unwrap();
+    assert!(asm.contains("code segs)"), "expected multi-segment DOS MZ .EXE assembly");
+    let exe = dir.join("bigcode.exe");
+    let size = wasm86::assemble(&asm, &exe, &tools).unwrap();
+    assert!(size > 80_000, "expected >80 KB multi-seg .EXE, got {size} B");
+    let relocs = verify_multiseg_mz_header(&exe);
+    assert!((2..=4).contains(&relocs), "unexpected reloc count: {relocs}");
+}
+
+/// Runs a >85 KB multi-segment code DOS MZ `.EXE` (2+ code segments relocated via
+/// standard DOS MZ header relocations) under Unicorn and verifies its 64-bit hash
+/// and PSP command line match the host bit-for-bit.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_multiseg_exe_over_64k_code() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let tools = Toolchain::detect();
+    let dir = out_dir("emulated_multiseg_exe_code");
+    let (src, expected_hash) = make_multiseg_exe_source(75);
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, src).unwrap();
+    let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools).unwrap();
+    let asm = wasm86::translate(&wasm, &exe_options(true)).unwrap();
+    let exe = dir.join("bigcode.exe");
+    let size = wasm86::assemble(&asm, &exe, &tools).unwrap();
+    assert!(size > 80_000, "expected >80 KB multi-seg .EXE, got {size} B");
+    verify_multiseg_mz_header(&exe);
+
+    let out = Command::new(&python)
+        .arg(root().join("tools/dosemu.py"))
+        .arg(&exe)
+        .args(["/MULTI", "SEG"])
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let expected = format!("{expected_hash:016x} /MULTI SEG\n");
+    assert_eq!(actual, expected);
+}
+
+/// Verifies the three pure-8086 assembly crypto intrinsics (`sha256_compress_asm`,
+/// `chacha20_block_asm`, `x25519_gf_mul_asm`) on emulated 8086 against NIST FIPS 180-4,
+/// RFC 8439, and RFC 7748 reference vectors.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_crypto_intrinsics() {
+    let source = r#"#![no_std]
+#![no_main]
+#[link(wasm_import_module = "wasm86")]
+extern "C" {
+    fn print_bytes(ptr: *const u8, len: usize);
+    fn sha256_compress_asm(state: *mut u32, block: *const u8);
+    fn chacha20_block_asm(state: *const u32, out: *mut u8);
+    fn x25519_gf_mul_asm(o: *mut i64, a: *const i64, b: *const i64);
+    fn exit(code: i32) -> !;
+}
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! { unsafe { exit(255) } }
+
+fn put_hex(bytes: &[u8]) {
+    let hex = b"0123456789abcdef";
+    let mut out = [0u8; 2];
+    for &b in bytes {
+        out[0] = hex[(b >> 4) as usize];
+        out[1] = hex[(b & 0xF) as usize];
+        unsafe { print_bytes(out.as_ptr(), 2) };
+    }
+    unsafe { print_bytes(b"\n".as_ptr(), 1) };
+}
+
+#[no_mangle]
+pub extern "C" fn _start() {
+    // 1. NIST SHA-256("abc")
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut blk = [0u8; 64];
+    blk[0] = b'a'; blk[1] = b'b'; blk[2] = b'c'; blk[3] = 0x80;
+    blk[63] = 24;
+    unsafe { sha256_compress_asm(h.as_mut_ptr(), blk.as_ptr()) };
+    let mut digest = [0u8; 32];
+    for i in 0..8 {
+        let be = h[i].to_be_bytes();
+        digest[i * 4..i * 4 + 4].copy_from_slice(&be);
+    }
+    put_hex(&digest);
+
+    // 2. RFC 8439 Section 2.3.2 ChaCha20 block
+    let cc_state: [u32; 16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        0x03020100, 0x07060504, 0x0b0a0908, 0x0f0e0d0c,
+        0x13121110, 0x17161514, 0x1b1a1918, 0x1f1e1d1c,
+        0x00000001, 0x09000000, 0x4a000000, 0x00000000,
+    ];
+    let mut cc_out = [0u8; 64];
+    unsafe { chacha20_block_asm(cc_state.as_ptr(), cc_out.as_mut_ptr()) };
+    put_hex(&cc_out[..16]);
+
+    // 3. GF(2^255-19) limb multiply: (2^255 - 20)^2 == (-1)^2 == 1 (mod 2^255 - 19)
+    let mut m1 = [0i64; 16];
+    m1[0] = 0xFFEC;
+    for i in 1..15 { m1[i] = 0xFFFF; }
+    m1[15] = 0x7FFF;
+    let mut prod = [0i64; 16];
+    unsafe { x25519_gf_mul_asm(prod.as_mut_ptr(), m1.as_ptr(), m1.as_ptr()) };
+    // TweetNaCl pack25519 canonical reduction modulo p = 2^255 - 19
+    for _ in 0..3 {
+        for i in 0..16 {
+            prod[i] += 1 << 16;
+            let c = prod[i] >> 16;
+            if i < 15 { prod[i + 1] += c - 1; } else { prod[0] += 38 * (c - 1); }
+            prod[i] -= c << 16;
+        }
+    }
+    let mut m = [0i64; 16];
+    for _ in 0..2 {
+        m[0] = prod[0] - 0xFFED;
+        for i in 1..15 {
+            m[i] = prod[i] - 0xFFFF - ((m[i - 1] >> 16) & 1);
+            m[i - 1] &= 0xFFFF;
+        }
+        m[15] = prod[15] - 0x7FFF - ((m[14] >> 16) & 1);
+        let b = (m[15] >> 16) & 1;
+        m[14] &= 0xFFFF;
+        if b == 0 { prod = m; }
+    }
+    let mut gf_bytes = [0u8; 4];
+    gf_bytes[0] = (prod[0] & 0xFF) as u8;
+    gf_bytes[1] = ((prod[0] >> 8) & 0xFF) as u8;
+    gf_bytes[2] = (prod[1] & 0xFF) as u8;
+    gf_bytes[3] = ((prod[1] >> 8) & 0xFF) as u8;
+    put_hex(&gf_bytes);
+}
+"#;
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let tools = Toolchain::detect();
+    let dir = out_dir("emulated_crypto");
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, source).unwrap();
+    let wasm = wasm86::build_rs_file(&rs, None, &Default::default(), &tools).unwrap();
+    let asm = wasm86::translate(&wasm, &Options::default()).unwrap();
+    let com = dir.join("crypto.com");
+    wasm86::assemble(&asm, &com, &tools).unwrap();
+    let out = Command::new(&python)
+        .arg(root().join("tools/dosemu.py"))
+        .arg(&com)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {python}: {e}"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let actual = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let expected = concat!(
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
+        "10f1e7e4d13b5915500fdd1fa32071c4\n",
+        "01000000\n",
+    );
+    assert_eq!(actual, expected, "8086 crypto intrinsics disagree with NIST/RFC vectors");
+}
+
+/// Runs `elks_hello` (1-seg a.out), a 2-seg medium a.out, and a 3-seg OS/2 NE binary
+/// under `tools/elks-emu.py` and exercises `wasm86 run --format elks`.
+#[test]
+#[ignore = "needs Python with unicorn; set WASM86_PYTHON"]
+fn emulated_elks_and_cli_run() {
+    let python = std::env::var("WASM86_PYTHON").unwrap_or_else(|_| "python3".into());
+    let bin = env!("CARGO_BIN_EXE_wasm86");
+
+    // 1. `wasm86 run --format elks` on `examples/elks_hello`
+    let out = Command::new(bin)
+        .env("WASM86_PYTHON", &python)
+        .args(["run", "--format", "elks"])
+        .arg(root().join("examples/elks_hello"))
+        .args(["--", "arg1", "arg2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "wasm86 run elks_hello failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ALL ELKS RUST CHECKS PASSED"), "unexpected stdout:\n{stdout}");
+
+    // 2. `wasm86 run` on DOS `examples/hello`
+    let out = Command::new(bin)
+        .env("WASM86_PYTHON", &python)
+        .args(["run", "-q"])
+        .arg(root().join("examples/hello"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "wasm86 run hello failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Hello"), "unexpected hello stdout");
 }

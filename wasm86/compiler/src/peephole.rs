@@ -299,6 +299,12 @@ fn dead_from(
         match n.op {
             "jmp" => return n.args.len() == 1 && follow(n.args[0], visited),
             "ret" | "retf" => return !matches!(reg, "ax" | "dx"),
+            "call" => {
+                // Non-runtime WASM/import calls pass all arguments on the stack and never read
+                // AX/BX/CX/DX (any register inside `[__table_funcs+bx]` was already caught above).
+                let is_rt = n.args.iter().any(|a| a.contains("_rt_"));
+                return !is_rt && matches!(reg, "ax" | "bx" | "cx" | "dx");
+            }
             "jcxz" | "loop" if reg == "cx" => return false,
             op if op.starts_with('j') || op == "loop" => {
                 if n.args.len() != 1 || !follow(n.args[0], visited) {
@@ -313,28 +319,33 @@ fn dead_from(
     false
 }
 
-/// Deletes `mov reg, x` / `xor reg, reg` whose result is never read.
+/// Deletes `mov reg, x` / `xor reg, reg` and pure ALU writes to a 16-bit register
+/// whose result (and flags, if modified) are never observed.
 fn dead_stores(lines: &mut Vec<String>) -> bool {
     let mut changed = false;
     let mut labels = label_map(lines);
     let mut i = 0;
     while i < lines.len() {
-        let reg = match parse(&lines[i]) {
-            Some(Line { op: "mov", args }) if args.len() == 2 && kind(args[0]) == Kind::Reg16 => {
-                args[0].to_string()
-            }
-            Some(Line { op: "xor", args })
-                if args.len() == 2 && kind(args[0]) == Kind::Reg16 && args[0] == args[1] =>
+        let Some(parsed) = parse(&lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let (reg, touches_flags) = match (parsed.op, parsed.args.as_slice()) {
+            ("mov", [d, _]) if kind(d) == Kind::Reg16 && *d != "bp" => (d.to_string(), false),
+            ("add" | "adc" | "sub" | "sbb" | "and" | "or" | "xor", [d, _])
+                if kind(d) == Kind::Reg16 && *d != "bp" =>
             {
-                args[0].to_string()
+                (d.to_string(), true)
+            }
+            ("inc" | "dec" | "neg" | "not", [d]) if kind(d) == Kind::Reg16 && *d != "bp" => {
+                (d.to_string(), parsed.op != "not")
             }
             _ => {
                 i += 1;
                 continue;
             }
         };
-        let is_xor = lines[i].trim_start().starts_with("xor");
-        if dead_at(lines, &labels, i + 1, &reg) && (!is_xor || flags_unobserved(lines, i + 1)) {
+        if dead_at(lines, &labels, i + 1, &reg) && (!touches_flags || flags_unobserved(lines, i + 1)) {
             lines.remove(i);
             labels = label_map(lines);
             changed = true;
@@ -346,23 +357,45 @@ fn dead_stores(lines: &mut Vec<String>) -> bool {
 }
 
 /// Replaces register source operands that hold a known constant with the
-/// immediate itself (`mov bx, 0x50` / `add ax, bx` -> `add ax, 0x50`).
-fn const_operands(lines: &mut [String]) -> bool {
+/// immediate itself (`mov bx, 0x50` / `add ax, bx` -> `add ax, 0x50`), and drops
+/// redundant reloads of the same constant into a register.
+fn const_operands(lines: &mut Vec<String>) -> bool {
     const REGS: [&str; 6] = ["ax", "bx", "cx", "dx", "si", "di"];
     let mut known: [Option<String>; 6] = Default::default();
     let slot = |r: &str| REGS.iter().position(|x| *x == r);
     let mut changed = false;
-    for line in lines.iter_mut() {
-        let code = line.split(';').next().unwrap_or("").trim().to_string();
+    let mut i = 0;
+    while i < lines.len() {
+        let code = lines[i].split(';').next().unwrap_or("").trim().to_string();
         if code.is_empty() {
+            i += 1;
             continue;
         }
-        let Some(n) = parse(line) else {
+        let Some(n) = parse(&lines[i]) else {
             known = Default::default();
+            i += 1;
             continue;
         };
         let op = n.op.to_string();
         let args: Vec<String> = n.args.iter().map(|a| a.to_string()).collect();
+
+        // Drop redundant `mov r, K` or `xor r, r` when `r` already holds `K` (or 0).
+        let redundant = match (op.as_str(), args.as_slice()) {
+            ("mov", [d, s]) if is_imm(s) => slot(d).is_some_and(|k| {
+                known[k].as_deref().and_then(parse_imm).zip(parse_imm(s)).is_some_and(|(a, b)| a == b)
+            }),
+            ("xor", [d, s]) if d == s => {
+                slot(d).is_some_and(|k| known[k].as_deref().and_then(parse_imm) == Some(0))
+                    && flags_unobserved(lines, i + 1)
+            }
+            _ => false,
+        };
+        if redundant {
+            lines.remove(i);
+            changed = true;
+            continue;
+        }
+
         let is_simple = simple(&n).is_some();
         let mut new_line = None;
         if is_simple && args.len() == 2 && args[0] != args[1] && op != "test" {
@@ -381,7 +414,7 @@ fn const_operands(lines: &mut [String]) -> bool {
             }
         }
         if let Some(l) = new_line {
-            *line = l;
+            lines[i] = l;
             changed = true;
         }
         // Update what each register is known to hold.
@@ -407,6 +440,7 @@ fn const_operands(lines: &mut [String]) -> bool {
             }
             _ => known = Default::default(),
         }
+        i += 1;
     }
     changed
 }
@@ -491,7 +525,10 @@ fn flags_unobserved(lines: &[String], from: usize) -> bool {
         if reads_flags(n.op) {
             return false;
         }
-        if writes_flags(n.op) {
+        if writes_flags(n.op) || matches!(n.op, "ret" | "retf") {
+            return true;
+        }
+        if n.op == "call" && !n.args.iter().any(|a| a.contains("_rt_")) {
             return true;
         }
         if simple(&n).is_none() && !matches!(n.op, "push" | "pop") {
@@ -598,11 +635,42 @@ fn fold_commutative(lines: &mut Vec<String>) -> bool {
     changed
 }
 
-/// Shorter encodings with identical results and flags.
-fn idioms(lines: &mut [String]) -> bool {
+/// Shorter encodings with identical results and flags, plus dead-CF branch cleanup after `test`.
+fn idioms(lines: &mut Vec<String>) -> bool {
     let mut changed = false;
-    for line in lines.iter_mut() {
-        let rep = match parse(line) {
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(Line { op: "test", ref args }) = parse(&lines[i]) {
+            if args.len() == 2 && args[0] == args[1] && kind(args[0]) == Kind::Reg16 {
+                // `test reg, reg` always clears CF=0: an immediately following `jb` (CF=1)
+                // can never trigger, and neither can a `jb` right after a single `ja`.
+                if let Some(Line { op: "jb", .. }) = lines.get(i + 1).and_then(|l| parse(l)) {
+                    lines.remove(i + 1);
+                    changed = true;
+                    continue;
+                }
+                if matches!(lines.get(i + 1).and_then(|l| parse(l)), Some(Line { op: "ja", .. }))
+                    && matches!(lines.get(i + 2).and_then(|l| parse(l)), Some(Line { op: "jb", .. }))
+                {
+                    lines.remove(i + 2);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        if let Some(Line { op: "add" | "sub" | "or" | "xor", ref args }) = parse(&lines[i]) {
+            if args.len() == 2
+                && kind(args[0]) == Kind::Reg16
+                && args[0] != "bp"
+                && parse_imm(args[1]) == Some(0)
+                && flags_unobserved(lines, i + 1)
+            {
+                lines.remove(i);
+                changed = true;
+                continue;
+            }
+        }
+        let rep = match parse(&lines[i]) {
             Some(Line { op: "and", args })
                 if args.len() == 2 && kind(args[0]) == Kind::Reg16 && args[1] == "0" =>
             {
@@ -613,12 +681,39 @@ fn idioms(lines: &mut [String]) -> bool {
             {
                 Some(format!("    test {0}, {0}", args[0]))
             }
+            Some(Line { op: "mov", args })
+                if args.len() == 2
+                    && kind(args[0]) == Kind::Reg16
+                    && args[1] == "0"
+                    && flags_unobserved(lines, i + 1) =>
+            {
+                Some(format!("    xor  {0}, {0}", args[0]))
+            }
+            Some(Line { op: "add", args })
+                if args.len() == 2
+                    && kind(args[0]) == Kind::Reg16
+                    && args[0] != "bp"
+                    && parse_imm(args[1]) == Some(1)
+                    && flags_unobserved(lines, i + 1) =>
+            {
+                Some(format!("    inc  {}", args[0]))
+            }
+            Some(Line { op: "sub", args })
+                if args.len() == 2
+                    && kind(args[0]) == Kind::Reg16
+                    && args[0] != "bp"
+                    && parse_imm(args[1]) == Some(1)
+                    && flags_unobserved(lines, i + 1) =>
+            {
+                Some(format!("    dec  {}", args[0]))
+            }
             _ => None,
         };
         if let Some(r) = rep {
-            *line = r;
+            lines[i] = r;
             changed = true;
         }
+        i += 1;
     }
     changed
 }
@@ -646,11 +741,13 @@ fn const_shift(func: &str, k: u32) -> Option<Vec<String>> {
         ("__rt_shru32", 8) => v.extend(
             ["    mov  al, ah", "    mov  ah, dl", "    mov  dl, dh", "    xor  dh, dh"].map(String::from),
         ),
-        ("__rt_shl32", 16..) => {
+        ("__rt_shl32", 16) => v.extend(["    mov  dx, ax".into(), "    xor  ax, ax".into()]),
+        ("__rt_shru32", 16) => v.extend(["    mov  ax, dx".into(), "    xor  dx, dx".into()]),
+        ("__rt_shl32", 17..) => {
             v.extend(["    mov  dx, ax".into(), "    xor  ax, ax".into()]);
             by("dx", "shl", k - 16, &mut v);
         }
-        ("__rt_shru32", 16..) => {
+        ("__rt_shru32", 17..) => {
             v.extend(["    mov  ax, dx".into(), "    xor  dx, dx".into()]);
             by("ax", "shr", k - 16, &mut v);
         }
@@ -659,24 +756,7 @@ fn const_shift(func: &str, k: u32) -> Option<Vec<String>> {
             by("ax", "sar", k - 16, &mut v);
             by("dx", "sar", 15, &mut v);
         }
-        ("__rt_shl32", _) => v.extend([
-            "    mov  bx, ax".into(),
-            format!("    mov  cl, {k}"),
-            "    shl  dx, cl".into(),
-            "    shl  ax, cl".into(),
-            format!("    mov  cl, {}", 16 - k),
-            "    shr  bx, cl".into(),
-            "    or   dx, bx".into(),
-        ]),
-        ("__rt_shru32" | "__rt_shrs32", _) => v.extend([
-            "    mov  bx, dx".into(),
-            format!("    mov  cl, {k}"),
-            "    shr  ax, cl".into(),
-            format!("    {}  dx, cl", if func == "__rt_shru32" { "shr" } else { "sar" }),
-            format!("    mov  cl, {}", 16 - k),
-            "    shl  bx, cl".into(),
-            "    or   ax, bx".into(),
-        ]),
+        // Keep mid-range shifts (2..15 except 8) as compact `call __rt_sh*32` (~3-4 B vs ~16 B inline).
         _ => return None,
     }
     Some(v)
@@ -799,23 +879,36 @@ mod tests {
 
     #[test]
     fn folds_constant_operands_and_shifts() {
-        let src = "    xor  ax, ax\n    push ax\n    mov  ax, 0x0007\n    push ax\n    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_shl32\n    push dx\n";
+        let src = "    xor  ax, ax\n    push ax\n    mov  ax, 0x0008\n    push ax\n    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_shl32\n    push dx\n    ret\n";
         assert_eq!(
             norm(&optimize(src)),
-            [
-                "pop ax",
-                "pop dx",
-                "mov bx, ax",
-                "mov cl, 7",
-                "shl dx, cl",
-                "shl ax, cl",
-                "mov cl, 9",
-                "shr bx, cl",
-                "or dx, bx",
-                "push dx"
-            ]
+            ["pop ax", "pop dx", "mov dh, dl", "mov dl, ah", "mov ah, al", "xor al, al", "push dx", "ret"]
         );
         let flags = "    xor  ax, ax\n    mov  ax, 1\n    jz   .L1\n";
         assert_eq!(norm(&optimize(flags)), norm(flags));
+        let dead_jb = "    test dx, dx\n    jb   .L1\n    ja   .L2\n";
+        assert_eq!(norm(&optimize(dead_jb)), ["test dx, dx", "ja .L2"]);
+        let dead_alu_and_dup_const = "    mov  dx, di\n    mov  ax, si\n    add  ax, 12\n    adc  dx, 0\n    mov  bx, ax\n    mov  ax, [es:bx]\n    xor  dx, dx\n    push dx\n    push ax\n    xor  ax, ax\n    push ax\n    xor  ax, ax\n    push ax\n    ret\n";
+        assert_eq!(
+            norm(&optimize(dead_alu_and_dup_const)),
+            [
+                "mov ax, si",
+                "add ax, 12",
+                "mov bx, ax",
+                "mov ax, [es:bx]",
+                "xor dx, dx",
+                "push dx",
+                "push ax",
+                "xor ax, ax",
+                "push ax",
+                "push ax",
+                "ret"
+            ]
+        );
+        let call_dead_and_inc = "    mov  dx, di\n    mov  ax, si\n    add  ax, 1\n    adc  dx, 0\n    mov  bx, ax\n    push word [es:bx]\n    call far [__fptr_func_7]\n";
+        assert_eq!(
+            norm(&optimize(call_dead_and_inc)),
+            ["mov ax, si", "inc ax", "mov bx, ax", "push word [es:bx]", "call far [__fptr_func_7]"]
+        );
     }
 }

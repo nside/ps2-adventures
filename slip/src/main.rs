@@ -1,5 +1,5 @@
-//! `ps2-slip`: Zero-sudo userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT &
-//! port-forwarding bridge for macOS and Linux.
+//! `ps2-slip`: Zero-sudo userspace RFC 1055 SLIP & RFC 1661/1662/1332 PPP
+//! IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge for macOS and Linux.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
@@ -8,20 +8,22 @@ use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ps2_slip::bridge::{Bridge, BridgeConfig};
+use ps2_slip::bridge::{Bridge, BridgeConfig, LinkMode};
 use ps2_slip::tcp::PortForward;
 use ps2_slip::transport::{SerialPort, SerialTxQueue};
 use ps2_slip::udp::DNS_PORT;
 
 const DEFAULT_EMU_PTY: &str = "build/emu/com1";
+const DEFAULT_SLIP_MTU: usize = 1024;
+const DEFAULT_PPP_MTU: usize = 1500;
 const DEFAULT_TX_GAP_US: u64 = 1500;
 const POLL_TICK_MS: libc::c_int = 5;
 
 const USAGE: &str = "\
-ps2-slip: Userspace RFC 1055 SLIP IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge
+ps2-slip: Userspace RFC 1055 SLIP & RFC 1661 PPP IPv4/ICMP/UDP/TCP NAT & port-forwarding bridge
 
 usage:
-  ps2-slip [--emulator | --port PATH] [--baud 38400]
+  ps2-slip [--emulator | --port PATH] [--slip | --ppp] [--baud 38400]
            [--guest-ip 10.0.2.15] [--gateway-ip 10.0.2.2]
            [--forward HOST_PORT:GUEST_PORT]... [-L HOST_PORT:GUEST_PORT]...
            [--dns 8.8.8.8] [--mtu 1024] [--tx-gap-us 1500] [--verbose]
@@ -30,24 +32,29 @@ options:
   --emulator                    connect to 86Box COM1 PTY (build/emu/com1)
   --emulator-pty PATH           connect to an explicit emulator PTY path
   --port PATH                   serial device path (default: $PS2_PORT)
+  --slip                        use RFC 1055 SLIP framing (default; ELKS ktcp)
+  --ppp                         use RFC 1661/1662/1332 PPP framing (DOS, Win3.1/95, Mac, Amiga, Unix)
   --baud N                      serial baud rate (default: 38400; 9600/19200/38400/57600/115200)
-  --guest-ip A.B.C.D            SLIP guest IPv4 address (default: 10.0.2.15)
+  --guest-ip A.B.C.D            guest IPv4 address (default: 10.0.2.15; assigned via IPCP in --ppp)
   --gateway-ip A.B.C.D          virtual gateway IPv4 address (default: 10.0.2.2)
   --forward, -L SPEC            forward 127.0.0.1:HOST_PORT -> guest:GUEST_PORT
                                 (SPEC is HOST_PORT:GUEST_PORT or BIND_IP:HOST_PORT:GUEST_PORT)
   --dns A.B.C.D[:PORT]          upstream DNS server for gateway:53 proxy (default: 8.8.8.8)
-  --mtu N                       SLIP MTU in bytes (default: 1024; TCP MSS clamped <= 512)
+  --mtu N                       link MTU in bytes (default: 1024 for SLIP, 1500 for PPP; TCP MSS clamped <= 512)
   --tx-gap-us N                 inter-byte TX pacing in microseconds for non-FIFO 8250 UARTs
                                 (default: 1500; set 0 for 16550A FIFO UARTs)
-  --verbose, -v                 log packets and TCP/UDP/ICMP events to stderr
+  --verbose, -v                 log packets, PPP LCP/IPCP state, and TCP/UDP/ICMP events to stderr
   --help, -h                    show this help
 
 environment:
   PS2_PORT                      default serial port when --port and --emulator are omitted
 
-example (ELKS v0.9.2):
-  # Guest: ktcp -b -p slip -s 38400 -l /dev/ttyS0 10.0.2.15 10.0.2.2 255.255.255.0
-  # Host:  ps2-slip --emulator -L 2323:23 -L 8086:80
+examples:
+  # ELKS v0.9.2 (SLIP):
+  #   Guest: ktcp -b -p slip -s 38400 -l /dev/ttyS0 10.0.2.15 10.0.2.2 255.255.255.0
+  #   Host:  ps2-slip --emulator -L 2323:23 -L 8086:80
+  # DOS / Windows 3.1/95 / Mac / Amiga / Unix (PPP):
+  #   Host:  ps2-slip --emulator --ppp --tx-gap-us 0 -v
 ";
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
@@ -141,11 +148,12 @@ fn parse_args(args: Vec<String>) -> CliOptions {
     let mut emulator = false;
     let mut emu_pty: Option<String> = None;
     let mut port_opt: Option<String> = None;
+    let mut link_mode = LinkMode::Slip;
     let mut baud: u32 = 38_400;
     let mut guest_ip = Ipv4Addr::new(10, 0, 2, 15);
     let mut gateway_ip = Ipv4Addr::new(10, 0, 2, 2);
     let mut dns_target = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), DNS_PORT);
-    let mut mtu: usize = 1024;
+    let mut mtu_opt: Option<usize> = None;
     let mut tx_gap_us: u64 = DEFAULT_TX_GAP_US;
     let mut forwards: Vec<PortForward> = Vec::new();
     let mut verbose = false;
@@ -174,6 +182,10 @@ fn parse_args(args: Vec<String>) -> CliOptions {
             port_opt = Some(next_val(&mut i, "--port"));
         } else if let Some(v) = arg.strip_prefix("--port=") {
             port_opt = Some(v.to_string());
+        } else if arg == "--slip" {
+            link_mode = LinkMode::Slip;
+        } else if arg == "--ppp" {
+            link_mode = LinkMode::Ppp;
         } else if arg == "--baud" {
             let s = next_val(&mut i, "--baud");
             baud = s
@@ -218,13 +230,15 @@ fn parse_args(args: Vec<String>) -> CliOptions {
             dns_target = parse_dns(v).unwrap_or_else(|e| fail(e));
         } else if arg == "--mtu" {
             let s = next_val(&mut i, "--mtu");
-            mtu = s
-                .parse()
-                .unwrap_or_else(|_| fail(format!("bad --mtu: {s}")));
+            mtu_opt = Some(
+                s.parse()
+                    .unwrap_or_else(|_| fail(format!("bad --mtu: {s}"))),
+            );
         } else if let Some(v) = arg.strip_prefix("--mtu=") {
-            mtu = v
-                .parse()
-                .unwrap_or_else(|_| fail(format!("bad --mtu: {v}")));
+            mtu_opt = Some(
+                v.parse()
+                    .unwrap_or_else(|_| fail(format!("bad --mtu: {v}"))),
+            );
         } else if arg == "--tx-gap-us" {
             let s = next_val(&mut i, "--tx-gap-us");
             tx_gap_us = s
@@ -243,6 +257,10 @@ fn parse_args(args: Vec<String>) -> CliOptions {
         i += 1;
     }
 
+    let mtu = mtu_opt.unwrap_or(match link_mode {
+        LinkMode::Slip => DEFAULT_SLIP_MTU,
+        LinkMode::Ppp => DEFAULT_PPP_MTU,
+    });
     if !(128..=2048).contains(&mtu) {
         fail(format!("--mtu must be between 128 and 2048 (got {mtu})"));
     }
@@ -264,6 +282,7 @@ fn parse_args(args: Vec<String>) -> CliOptions {
             gateway_ip,
             dns_target,
             mtu,
+            link_mode,
             forwards,
             verbose,
         },
@@ -284,12 +303,16 @@ fn main() {
         ))
     });
     let mut bridge = Bridge::new(opts.bridge_cfg).unwrap_or_else(|e| {
-        fail(format!("cannot initialize SLIP bridge: {e}"));
+        fail(format!("cannot initialize serial bridge: {e}"));
     });
     let mut tx_queue = SerialTxQueue::new(Duration::from_micros(opts.tx_gap_us));
 
+    let mode_label = match bridge.config().link_mode {
+        LinkMode::Slip => "SLIP",
+        LinkMode::Ppp => "PPP",
+    };
     eprintln!(
-        "ps2-slip: bridge ready on {} ({} baud, 8N1{})",
+        "ps2-slip: {mode_label} bridge ready on {} ({} baud, 8N1{})",
         opts.port_path.display(),
         opts.baud,
         if opts.tx_gap_us > 0 {
@@ -330,7 +353,7 @@ fn main() {
         loop {
             match serial.read_nonblocking(&mut rx_buf) {
                 Ok(0) => break,
-                Ok(n) => bridge.feed_slip_bytes(&rx_buf[..n], now),
+                Ok(n) => bridge.feed_serial_bytes(&rx_buf[..n], now),
                 Err(e) => {
                     eprintln!("ps2-slip: serial read error: {e}");
                     RUNNING.store(false, Ordering::SeqCst);
@@ -342,10 +365,10 @@ fn main() {
             break;
         }
 
-        // 2. Drive host TCP listeners, TCP streams, UDP NAT sockets, and timers.
+        // 2. Drive PPP control timers, host TCP listeners/streams, UDP NAT sockets, and timers.
         bridge.poll_network(now);
 
-        // 3. Move newly generated SLIP frames into the paced TX queue and flush.
+        // 3. Move newly generated link frames into the paced TX queue and flush.
         if bridge.has_tx_bytes() {
             let out = bridge.take_tx_bytes();
             tx_queue.enqueue(&out);
@@ -419,13 +442,29 @@ fn main() {
         }
     }
 
-    eprintln!(
-        "ps2-slip: stopped (rx_frames={}, tx_frames={}, icmp_replies={}, bad_ip={})",
-        bridge.stats.rx_frames,
-        bridge.stats.tx_frames,
-        bridge.stats.icmp_replies,
-        bridge.stats.bad_ip_packets
-    );
+    if let Some(ppp) = bridge.ppp() {
+        let st = ppp.stats();
+        eprintln!(
+            "ps2-slip: stopped (mode=ppp, lcp={:?}, ipcp={:?}, rx_frames={}, tx_frames={}, ipv4_rx={}, ipv4_tx={}, bad_fcs={}, icmp_replies={}, bad_ip={})",
+            ppp.lcp_state(),
+            ppp.ipcp_state(),
+            st.frames_rx,
+            st.frames_tx,
+            st.ipv4_rx,
+            st.ipv4_tx,
+            st.bad_fcs_drops,
+            bridge.stats.icmp_replies,
+            bridge.stats.bad_ip_packets
+        );
+    } else {
+        eprintln!(
+            "ps2-slip: stopped (rx_frames={}, tx_frames={}, icmp_replies={}, bad_ip={})",
+            bridge.stats.rx_frames,
+            bridge.stats.tx_frames,
+            bridge.stats.icmp_replies,
+            bridge.stats.bad_ip_packets
+        );
+    }
 }
 
 #[cfg(test)]
@@ -460,5 +499,29 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353)
         );
         assert!(parse_dns("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn parse_args_slip_default_and_ppp_flag() {
+        let slip_opts = parse_args(vec!["--emulator".into()]);
+        assert_eq!(slip_opts.bridge_cfg.link_mode, LinkMode::Slip);
+        assert_eq!(slip_opts.bridge_cfg.mtu, DEFAULT_SLIP_MTU);
+
+        let ppp_opts = parse_args(vec!["--emulator".into(), "--ppp".into()]);
+        assert_eq!(ppp_opts.bridge_cfg.link_mode, LinkMode::Ppp);
+        assert_eq!(ppp_opts.bridge_cfg.mtu, DEFAULT_PPP_MTU);
+
+        let ppp_custom_mtu = parse_args(vec![
+            "--emulator".into(),
+            "--ppp".into(),
+            "--mtu".into(),
+            "1024".into(),
+        ]);
+        assert_eq!(ppp_custom_mtu.bridge_cfg.link_mode, LinkMode::Ppp);
+        assert_eq!(ppp_custom_mtu.bridge_cfg.mtu, 1024);
+
+        let back_to_slip = parse_args(vec!["--emulator".into(), "--ppp".into(), "--slip".into()]);
+        assert_eq!(back_to_slip.bridge_cfg.link_mode, LinkMode::Slip);
+        assert_eq!(back_to_slip.bridge_cfg.mtu, DEFAULT_SLIP_MTU);
     }
 }

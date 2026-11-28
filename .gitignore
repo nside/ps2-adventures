@@ -9,3 +9,5 @@
 /backup/*
 !/backup/.gitkeep
 *.part
+__pycache__/
+*.pyc

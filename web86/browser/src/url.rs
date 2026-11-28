@@ -16,6 +16,7 @@ pub enum Scheme {
     Http,
     Https,
     Gopher,
+    Gemini,
     File,
     About,
 }
@@ -27,6 +28,7 @@ impl Scheme {
             Scheme::Http => 80,
             Scheme::Https => 443,
             Scheme::Gopher => 70,
+            Scheme::Gemini => 1965,
             Scheme::File | Scheme::About => 0,
         }
     }
@@ -37,6 +39,7 @@ impl Scheme {
             Scheme::Http => b"http",
             Scheme::Https => b"https",
             Scheme::Gopher => b"gopher",
+            Scheme::Gemini => b"gemini",
             Scheme::File => b"file",
             Scheme::About => b"about",
         }
@@ -111,6 +114,7 @@ impl Url {
             (b"http://", Scheme::Http),
             (b"https://", Scheme::Https),
             (b"gopher://", Scheme::Gopher),
+            (b"gemini://", Scheme::Gemini),
             (b"file://", Scheme::File),
             (b"about:", Scheme::About),
         ];
@@ -170,7 +174,7 @@ impl Url {
         }
         if r.starts_with(b"//") {
             let sc = match self.scheme {
-                Scheme::Http | Scheme::Https | Scheme::Gopher => self.scheme,
+                Scheme::Http | Scheme::Https | Scheme::Gopher | Scheme::Gemini => self.scheme,
                 _ => Scheme::Http,
             };
             return parse_net_url_into(sc, &r[2..], out);

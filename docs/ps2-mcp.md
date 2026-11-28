@@ -131,6 +131,19 @@ Upload the new `MON25.COM` with `ps2_put_file` (or `ps2-mon put`), then run
 | `--allow-system-files` | Let `ps2_put_file` and `ps2_run_program` replace `COMMAND.COM`, `IBMBIO.COM`, `IBMDOS.COM`, `CONFIG.SYS`, `AUTOEXEC.BAT` |
 | `--log PATH` | Log of state-changing calls; default `logs/ps2-mcp.log` |
 | `--backup-dir PATH` | Where disk images live; default `backup` |
+| `--elks-addr HOST:PORT` | Default ELKS Telnet endpoint forwarded by `ps2-slip -L 2323:23` (default `127.0.0.1:2323`) |
+| `--elks-user NAME` | Default ELKS login username (default `root`) |
+
+## ELKS Linux-8086 Remote Control (`elks_*` Tools)
+
+When the PS/2 (or 86Box) has booted ELKS Linux-8086 via `IMGBOOT` and `ps2-slip` is bridging `COM1` with `-L 2323:23`, `ps2-mcp` exposes 4 additional MCP tools alongside the 18 DOS `MON25` tools (**22 tools total**):
+
+| Tool | Purpose |
+|---|---|
+| `elks_connect` | Connects to the forwarded ELKS Telnet port (default `127.0.0.1:2323`), negotiates RFC 854 IAC options, logs in as `root` (or custom user/password), or closes the session (`disconnect: true`). |
+| `elks_exec` | Executes a single-line ELKS shell command wrapped in unique start/end sentinels and returns exact stdout, integer `exit_code`, and elapsed milliseconds. |
+| `elks_status` | Returns the connected ELKS endpoint, `uname -a`, `meminfo`, and network state (`ifconfig` / `net show`). |
+| `elks_transfer` | Uploads (`write`) or downloads (`read`) files (including arbitrary binary executables) using pure octal `printf` chunks sized for ELKS's 256-byte canonical TTY buffer and `od`/`hd` decoding. Blocks raw device writes (`/dev/hd*`, `/dev/fd*`, `/dev/mem`, etc.) unless `--allow-raw-disk` is enabled. |
 
 ## When something goes wrong
 

@@ -29,11 +29,14 @@
 
 pub mod bios;
 pub mod console;
+pub mod crypto;
 pub mod dos;
 pub mod elks;
 pub mod far;
 pub mod fixed;
+pub mod gfx;
 pub mod heap;
+pub mod io;
 pub mod keyboard;
 pub mod port;
 pub mod process;

@@ -9,6 +9,7 @@ pub mod bootstrap;
 pub mod client;
 pub mod cp437;
 pub mod dos;
+pub mod elks;
 pub mod keys;
 pub mod mock;
 pub mod proto;
@@ -17,5 +18,6 @@ pub mod transport;
 pub mod util;
 
 pub use client::{Client, Error, Options, Result};
+pub use elks::{ElksExecResult, ElksSession, ElksStatus, ReadWrite, TelnetFilter};
 pub use proto::{Info, Regs};
 pub use transport::{SerialFd, Transport};

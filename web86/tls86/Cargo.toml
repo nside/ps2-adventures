@@ -14,6 +14,7 @@ categories = ["cryptography", "no-std", "network-programming"]
 [features]
 default = []
 sizecheck = []
+asm-crypto = []
 
 [[bin]]
 name = "tls86_sizecheck"

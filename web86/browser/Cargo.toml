@@ -2,7 +2,11 @@
 name = "web86-browser"
 version = "0.1.0"
 edition = "2021"
-description = "Standalone #![no_std] 8086 web browser core and 80x25 ANSI TUI"
+description = "Standalone zero-dependency #![no_std] 8086 web browser core (HTTP/1.1, DNS-over-TCP, Gopher, streaming HTML/forms/tables, and 80x25 ANSI TUI)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["browser", "no-std", "8086", "html", "tui"]
+categories = ["no-std", "web-programming::http-client", "command-line-interface"]
 publish = false
 
 [workspace]

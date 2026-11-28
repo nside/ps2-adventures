@@ -1,6 +1,8 @@
 //! 8086 runtime routines and `wasm86` host import implementations,
 //! emitted into the NASM output when referenced.
 
+use std::borrow::Cow;
+
 use crate::OutputFormat;
 
 pub const COM_PREAMBLE: &str = r#"; ============================================================================
@@ -227,6 +229,8 @@ __msg_trap_len equ $ - __msg_trap
 align 2
 __elks_init_sp: dw 0
 __mem_seg:      dw 0
+__qsq_seg:      dw 0
+__q4_seg:       dw 0
 __tmp64_a:      dq 0
 __tmp64_b:      dq 0
 __tmp64_q:      dq 0
@@ -319,16 +323,101 @@ __trap:
 
 "#;
 
-/// Adapts a near-call ELKS host import (`[bp+4]` args, `ret`) to the far-call
-/// convention (`[bp+6]` args, `retf`) used in multi-segment ELKS executables.
+/// Startup body for multi-segment DOS MZ `.EXE` executables (`text0..text{K-1}`).
+/// DOS enters with `CS = load_seg` (`text0`), `DS = ES = PSP`, `SS = load_seg + __stack_para`.
+/// Standard DOS MZ relocations have already added `load_seg` to each word in `[__cs_table]`.
+pub const EXE_MULTISEG_INIT: &str = r#"__image_start:
+entry:
+    cld
+    mov  [cs:__psp_seg], es
+    push cs
+    pop  ds
+
+    ; Patch far function pointer table from DOS-relocated __cs_table.
+    mov  si, __far_ptr_start
+    mov  cx, (__far_ptr_end - __far_ptr_start) / 4
+    jcxz .fptrs_done
+.fptrs_lp:
+    mov  bx, [si+2]
+    shl  bx, 1
+    mov  ax, [__cs_table+bx]
+    mov  [si+2], ax
+    add  si, 4
+    loop .fptrs_lp
+.fptrs_done:
+
+    ; Shrink our PSP memory block from max_extra_paras down to PSP (16 paras)
+    ; plus all code/init-data segments plus our hardware stack.
+    ; ES still holds PSP.
+    mov  bx, 0x10 + __stack_para + ((__stack_size + 15) >> 4)
+    mov  ah, 0x4A
+    int  0x21
+    jc   __oom
+
+    ; Allocate a fresh 64 KB (4096-paragraph) linear memory segment from DOS.
+    mov  bx, 0x1000
+    mov  ah, 0x48
+    int  0x21
+    jc   __oom
+    mov  [__mem_seg], ax
+
+    ; Zero-fill the entire 64 KB linear memory segment (32,768 words).
+    mov  es, ax
+    xor  di, di
+    xor  ax, ax
+    mov  cx, 0x8000
+    rep  stosw
+
+    ; Copy active WASM data segments into linear memory.
+    call __init_data
+    push cs
+    pop  ds
+
+    ; Run exported _start() and exit cleanly on return. Compiled code keeps
+    ; DS = text0 (CS0) and ES = linear memory throughout.
+    mov  es, [__mem_seg]
+    call __entry_start
+    push cs
+    pop  ds
+    mov  ax, 0x4C00
+    int  0x21
+
+"#;
+
+/// Adapts a near-call host import (`[bp+4]` args, `ret`) to the far-call
+/// convention (`[bp+6]` args, `retf`) used in multi-segment executables.
+/// Preserves near `ret` inside internal local helper subroutines (`call .helper`).
 pub fn adapt_import_for_far_call(src: &str) -> String {
+    let mut local_subs = std::collections::HashSet::new();
+    for line in src.lines() {
+        let code = line.split(';').next().unwrap_or("").trim();
+        if let Some(target) = code.strip_prefix("call ") {
+            let t = target.trim();
+            if t.starts_with('.') {
+                local_subs.insert(t.to_string());
+            }
+        }
+    }
+    let mut in_local_sub = false;
     let mut out = String::with_capacity(src.len() + 32);
     for line in src.lines() {
         let (code, comment) = match line.find(';') {
             Some(i) => (&line[..i], &line[i..]),
             None => (line, ""),
         };
-        if code.trim() == "ret" {
+        let trimmed = code.trim();
+        if let Some(lbl) = trimmed.strip_suffix(':') {
+            if local_subs.contains(lbl) {
+                in_local_sub = true;
+            }
+        }
+        if trimmed == "ret" {
+            if in_local_sub {
+                in_local_sub = false;
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
             out.push_str("    retf");
             if !comment.is_empty() {
                 out.push(' ');
@@ -702,9 +791,87 @@ __rt_rotr32:                    ; rotate right DX:AX by (CL & 31) -> DX:AX
 .done:
     ret
 
+__rt_cmp32_u:                   ; unsigned compare DX:AX vs CX:BX (sets CF/ZF)
+    cmp  dx, cx
+    jne  .done
+    cmp  ax, bx
+.done:
+    ret
+
+__rt_cmp32_s:                   ; signed compare DX:AX vs CX:BX -> AL: -1, 0, +1
+    cmp  dx, cx
+    jl   .lt
+    jg   .gt
+    cmp  ax, bx
+    jb   .lt
+    ja   .gt
+    xor  al, al
+    ret
+.lt:
+    mov  al, -1
+    ret
+.gt:
+    mov  al, 1
+    ret
+
 ; ----------------------------------------------------------------------------
 ; 64-bit helpers (__tmp64_a op __tmp64_b -> __tmp64_a / DX:AX)
 ; ----------------------------------------------------------------------------
+
+__rt_add64:                     ; __tmp64_a += __tmp64_b
+    mov  ax, [__tmp64_b+0]
+    add  [__tmp64_a+0], ax
+    mov  ax, [__tmp64_b+2]
+    adc  [__tmp64_a+2], ax
+    mov  ax, [__tmp64_b+4]
+    adc  [__tmp64_a+4], ax
+    mov  ax, [__tmp64_b+6]
+    adc  [__tmp64_a+6], ax
+    ret
+
+__rt_sub64:                     ; __tmp64_a -= __tmp64_b
+    mov  ax, [__tmp64_b+0]
+    sub  [__tmp64_a+0], ax
+    mov  ax, [__tmp64_b+2]
+    sbb  [__tmp64_a+2], ax
+    mov  ax, [__tmp64_b+4]
+    sbb  [__tmp64_a+4], ax
+    mov  ax, [__tmp64_b+6]
+    sbb  [__tmp64_a+6], ax
+    ret
+
+__rt_and64:                     ; __tmp64_a &= __tmp64_b
+    mov  ax, [__tmp64_b+0]
+    and  [__tmp64_a+0], ax
+    mov  ax, [__tmp64_b+2]
+    and  [__tmp64_a+2], ax
+    mov  ax, [__tmp64_b+4]
+    and  [__tmp64_a+4], ax
+    mov  ax, [__tmp64_b+6]
+    and  [__tmp64_a+6], ax
+    ret
+
+__rt_or64:                      ; __tmp64_a |= __tmp64_b
+    mov  ax, [__tmp64_b+0]
+    or   [__tmp64_a+0], ax
+    mov  ax, [__tmp64_b+2]
+    or   [__tmp64_a+2], ax
+    mov  ax, [__tmp64_b+4]
+    or   [__tmp64_a+4], ax
+    mov  ax, [__tmp64_b+6]
+    or   [__tmp64_a+6], ax
+    ret
+
+__rt_xor64:                     ; __tmp64_a ^= __tmp64_b
+    mov  ax, [__tmp64_b+0]
+    xor  [__tmp64_a+0], ax
+    mov  ax, [__tmp64_b+2]
+    xor  [__tmp64_a+2], ax
+    mov  ax, [__tmp64_b+4]
+    xor  [__tmp64_a+4], ax
+    mov  ax, [__tmp64_b+6]
+    xor  [__tmp64_a+6], ax
+    ret
 
 __rt_mul64:                     ; __tmp64_a * __tmp64_b -> __tmp64_a
     push si
@@ -1084,11 +1251,11 @@ __rt_memfill:                   ; DI=dst, AL=val, CX=len in __mem_seg
 /// host import. Calling convention matches compiled WASM functions:
 /// arguments pushed left-to-right on the 8086 stack (`i32` = 4 bytes `[lo, hi]`),
 /// callee cleans only its own frame (caller cleans args), return value in `DX:AX`.
-pub fn emit_import(name: &str, format: OutputFormat) -> Option<&'static str> {
+pub fn emit_import(name: &str, format: OutputFormat) -> Option<Cow<'static, str>> {
     if format == OutputFormat::Elks {
         return emit_elks_import(name);
     }
-    Some(match name {
+    Some(Cow::Borrowed(match name {
         // fn exit(code: i32) -> !   [bp+4] = code_lo
         "exit" => {
             r#"__imp_exit:
@@ -2528,7 +2695,7 @@ pub fn emit_import(name: &str, format: OutputFormat) -> Option<&'static str> {
     test cx, cx
     jz   .all_zero
     mov  si, [bp+12]
-    mov  ds, [cs:__mem_seg]
+    mov  ds, [__mem_seg]
     xor  bx, bx                 ; amax_lo
     xor  di, di                 ; amax_hi
 .max_lp:
@@ -2703,8 +2870,734 @@ pub fn emit_import(name: &str, format: OutputFormat) -> Option<&'static str> {
     ret
 "#
         }
+        // fn sha256_compress_asm(state_ptr: *mut u32, block_ptr: *const u8)
+        // [bp+8]=state ([u32; 8] in ES), [bp+4]=block ([u8; 64] in ES)
+        // Pure-8086 SHA-256 compression (FIPS 180-4) with rolling 16-word schedule.
+        "sha256_compress_asm" => {
+            r#"__imp_sha256_compress_asm:
+    push bp
+    mov  bp, sp
+    sub  sp, 112                ; [bp-64..0]=w[16], [bp-96..-64]=a..h, [bp-100]=t1, [bp-104]=t2, [bp-106]=i, [bp-110]=tmp32
+    push si
+    push di
+    cld
+    ; Load 16 big-endian u32 words from [es:block_ptr] into w[0..16] at [bp-64]
+    mov  si, [bp+4]
+    xor  di, di
+.ld_w:
+    mov  ah, [es:si+0]
+    mov  al, [es:si+1]
+    mov  [bp+di-62], ax
+    mov  ah, [es:si+2]
+    mov  al, [es:si+3]
+    mov  [bp+di-64], ax
+    add  si, 4
+    add  di, 4
+    cmp  di, 64
+    jb   .ld_w
+    ; Copy state[0..8] from [es:state_ptr] to a..h at [bp-96..bp-64]
+    mov  si, [bp+8]
+    xor  di, di
+.ld_s:
+    mov  ax, [es:si]
+    mov  [bp+di-96], ax
+    add  si, 2
+    add  di, 2
+    cmp  di, 32
+    jb   .ld_s
+    mov  word [bp-106], 0
+.round:
+    mov  bx, [bp-106]
+    cmp  bx, 16
+    jb   .no_sched
+    ; w1 = w[(i+1)&15]; s0 = rotr(w1,7) ^ rotr(w1,18) ^ (w1>>3)
+    mov  si, bx
+    inc  si
+    and  si, 15
+    shl  si, 1
+    shl  si, 1
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    ; shr 3
+    shr  dx, 1
+    rcr  ax, 1
+    shr  dx, 1
+    rcr  ax, 1
+    shr  dx, 1
+    rcr  ax, 1
+    mov  cx, ax
+    mov  di, dx
+    ; rotr 7 = rotr 8 then rotl 1  (start DH=b3, DL=b2, AH=b1, AL=b0)
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    xchg al, ah                 ; AH=b0, AL=b1
+    xchg dl, dh                 ; DH=b2, DL=b3
+    xchg dh, ah                 ; DH=b0, DL=b3, AH=b2, AL=b1 -> EXACT rotr 8!
+    mov  bx, dx
+    shl  bx, 1
+    rcl  ax, 1
+    rcl  dx, 1                  ; rotl 1 -> EXACT rotr 7!
+    xor  cx, ax
+    xor  di, dx
+    ; rotr 18 = xchg ax,dx (rotr 16) then rotr 2
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    xchg ax, dx
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    xor  cx, ax
+    xor  di, dx
+    mov  [bp-110], cx           ; save s0_lo
+    mov  [bp-108], di           ; save s0_hi
+    ; w14 = w[(i+14)&15]; s1 = rotr(w14,17) ^ rotr(w14,19) ^ (w14>>10)
+    mov  bx, [bp-106]
+    mov  si, bx
+    add  si, 14
+    and  si, 15
+    shl  si, 1
+    shl  si, 1
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    ; shr 10 = shr 8 then shr 2
+    mov  al, ah
+    mov  ah, dl
+    mov  dl, dh
+    xor  dh, dh
+    shr  dx, 1
+    rcr  ax, 1
+    shr  dx, 1
+    rcr  ax, 1
+    mov  cx, ax
+    mov  di, dx
+    ; rotr 17 = xchg + rotr 1
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    xchg ax, dx
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    xor  cx, ax
+    xor  di, dx
+    ; rotr 19 = 2 more rotr 1
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    xor  cx, ax
+    xor  di, dx
+    ; w[i&15] += s0 + w[(i+9)&15] + s1
+    add  cx, [bp-110]
+    adc  di, [bp-108]
+    mov  bx, [bp-106]
+    mov  si, bx
+    add  si, 9
+    and  si, 15
+    shl  si, 1
+    shl  si, 1
+    add  cx, [bp+si-64]
+    adc  di, [bp+si-62]
+    mov  si, bx
+    and  si, 15
+    shl  si, 1
+    shl  si, 1
+    add  [bp+si-64], cx
+    adc  [bp+si-62], di
+.no_sched:
+    ; S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)   (e = [bp-80])
+    mov  ax, [bp-80]
+    mov  dx, [bp-78]
+    ; rotr 6 = rotr 8 then rotl 2
+    xchg al, ah
+    xchg dl, dh
+    xchg dh, ah                 ; rotr 8
+    mov  bx, dx
+    shl  bx, 1
+    rcl  ax, 1
+    rcl  dx, 1
+    mov  bx, dx
+    shl  bx, 1
+    rcl  ax, 1
+    rcl  dx, 1                  ; rotr 6
+    mov  si, ax
+    mov  di, dx
+    ; rotr 11 = rotr 6 then rotr 5
+    mov  cx, 5
+.e11:
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    loop .e11
+    xor  si, ax
+    xor  di, dx
+    ; rotr 25 = rotr 24 (rotl 8) then rotr 1
+    mov  ax, [bp-80]
+    mov  dx, [bp-78]
+    xchg al, ah
+    xchg dl, dh
+    xchg dl, al                 ; rotl 8 = rotr 24
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1                  ; rotr 25
+    xor  si, ax
+    xor  di, dx
+    ; ch = (e & f) ^ ((~e) & g)   (f=[bp-76], g=[bp-72])
+    mov  ax, [bp-80]
+    mov  dx, [bp-78]
+    mov  bx, ax
+    mov  cx, dx
+    and  ax, [bp-76]
+    and  dx, [bp-74]
+    not  bx
+    not  cx
+    and  bx, [bp-72]
+    and  cx, [bp-70]
+    xor  ax, bx
+    xor  dx, cx
+    ; temp1 = h + S1 + ch + K[i] + w[i&15]   (h=[bp-68])
+    add  ax, si
+    adc  dx, di
+    add  ax, [bp-68]
+    adc  dx, [bp-66]
+    mov  bx, [bp-106]
+    mov  si, bx
+    shl  si, 1
+    shl  si, 1
+    add  ax, [cs:.k_tbl+si]
+    adc  dx, [cs:.k_tbl+si+2]
+    and  si, 63
+    add  ax, [bp+si-64]
+    adc  dx, [bp+si-62]
+    mov  [bp-100], ax
+    mov  [bp-98], dx
+    ; S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)   (a=[bp-96])
+    mov  ax, [bp-96]
+    mov  dx, [bp-94]
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    mov  bx, ax
+    shr  bx, 1
+    rcr  dx, 1
+    rcr  ax, 1                  ; rotr 2
+    mov  si, ax
+    mov  di, dx
+    ; rotr 22 = xchg (rotr 16) + rotr 6 = rotr 24 (rotl 8) + rotl 2
+    mov  ax, [bp-96]
+    mov  dx, [bp-94]
+    xchg al, ah
+    xchg dl, dh
+    xchg dl, al                 ; rotr 24
+    mov  bx, dx
+    shl  bx, 1
+    rcl  ax, 1
+    rcl  dx, 1
+    mov  bx, dx
+    shl  bx, 1
+    rcl  ax, 1
+    rcl  dx, 1                  ; rotr 22
+    xor  si, ax
+    xor  di, dx
+    ; rotr 13 = xchg (rotr 16) + rotl 3
+    mov  ax, [bp-96]
+    mov  dx, [bp-94]
+    xchg ax, dx                 ; rotr 16
+    mov  cx, 3
+.a13:
+    mov  bx, dx
+    shl  bx, 1
+    rcl  ax, 1
+    rcl  dx, 1
+    loop .a13                   ; rotr 13
+    xor  si, ax
+    xor  di, dx
+    ; maj = (a & b) ^ (a & c) ^ (b & c)   (b=[bp-92], c=[bp-88])
+    mov  ax, [bp-96]
+    mov  dx, [bp-94]
+    mov  bx, ax
+    mov  cx, dx
+    and  ax, [bp-92]
+    and  dx, [bp-90]
+    and  bx, [bp-88]
+    and  cx, [bp-86]
+    xor  ax, bx
+    xor  dx, cx
+    mov  bx, [bp-92]
+    mov  cx, [bp-90]
+    and  bx, [bp-88]
+    and  cx, [bp-86]
+    xor  ax, bx
+    xor  dx, cx
+    ; temp2 = S0 + maj
+    add  ax, si
+    adc  dx, di
+    mov  [bp-104], ax
+    mov  [bp-102], dx
+    ; Shift working vars: h=g, g=f, f=e, e=d+t1, d=c, c=b, b=a, a=t1+t2
+    mov  ax, [bp-72]
+    mov  [bp-68], ax
+    mov  ax, [bp-70]
+    mov  [bp-66], ax
+    mov  ax, [bp-76]
+    mov  [bp-72], ax
+    mov  ax, [bp-74]
+    mov  [bp-70], ax
+    mov  ax, [bp-80]
+    mov  [bp-76], ax
+    mov  ax, [bp-78]
+    mov  [bp-74], ax
+    mov  ax, [bp-84]
+    mov  dx, [bp-82]
+    add  ax, [bp-100]
+    adc  dx, [bp-98]
+    mov  [bp-80], ax
+    mov  [bp-78], dx
+    mov  ax, [bp-88]
+    mov  [bp-84], ax
+    mov  ax, [bp-86]
+    mov  [bp-82], ax
+    mov  ax, [bp-92]
+    mov  [bp-88], ax
+    mov  ax, [bp-90]
+    mov  [bp-86], ax
+    mov  ax, [bp-96]
+    mov  [bp-92], ax
+    mov  ax, [bp-94]
+    mov  [bp-90], ax
+    mov  ax, [bp-100]
+    mov  dx, [bp-98]
+    add  ax, [bp-104]
+    adc  dx, [bp-102]
+    mov  [bp-96], ax
+    mov  [bp-94], dx
+    inc  word [bp-106]
+    cmp  word [bp-106], 64
+    jae  .done_rounds
+    jmp  near .round
+.done_rounds:
+    ; Add a..h back into [es:state_ptr]
+    mov  si, [bp+8]
+    xor  di, di
+.st_s:
+    mov  ax, [bp+di-96]
+    mov  dx, [bp+di-94]
+    add  [es:si], ax
+    adc  [es:si+2], dx
+    add  si, 4
+    add  di, 4
+    cmp  di, 32
+    jb   .st_s
+    pop  di
+    pop  si
+    mov  sp, bp
+    pop  bp
+    ret
+.k_tbl:
+    dd 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
+    dd 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
+    dd 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
+    dd 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967
+    dd 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85
+    dd 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070
+    dd 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
+    dd 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+"#
+        }
+        // fn chacha20_block_asm(state_ptr: *const u32, out_ptr: *mut u8)
+        // [bp+8]=state ([u32; 16] in ES), [bp+4]=out ([u8; 64] in ES)
+        // Pure-8086 RFC 8439 ChaCha20 20-round block function.
+        "chacha20_block_asm" => {
+            r#"__imp_chacha20_block_asm:
+    push bp
+    mov  bp, sp
+    sub  sp, 68                 ; [bp-64..0]=w[16], [bp-66]=dbl_round, [bp-68]=qr_off
+    push si
+    push di
+    cld
+    mov  si, [bp+8]
+    xor  di, di
+.cp_in:
+    mov  ax, [es:si]
+    mov  [bp+di-64], ax
+    add  si, 2
+    add  di, 2
+    cmp  di, 64
+    jb   .cp_in
+    mov  word [bp-66], 10
+.dbl_lp:
+    mov  word [bp-68], 0
+.qr_lp:
+    mov  bx, [bp-68]
+    ; Step 1: a += b; d ^= a; d <<<= 16
+    mov  al, [cs:.qr_tbl+bx+0]
+    cbw
+    mov  si, ax
+    mov  al, [cs:.qr_tbl+bx+1]
+    cbw
+    mov  di, ax
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    add  ax, [bp+di-64]
+    adc  dx, [bp+di-62]
+    mov  [bp+si-64], ax
+    mov  [bp+si-62], dx
+    mov  cl, [cs:.qr_tbl+bx+3]
+    xor  ch, ch
+    mov  di, cx
+    xor  ax, [bp+di-64]
+    xor  dx, [bp+di-62]
+    xchg ax, dx                 ; rotl 16
+    mov  [bp+di-64], ax
+    mov  [bp+di-62], dx
+    ; Step 2: c += d; b ^= c; b <<<= 12 (= rotl 16 + rotr 4)
+    mov  cl, [cs:.qr_tbl+bx+2]
+    xor  ch, ch
+    mov  si, cx
+    add  ax, [bp+si-64]
+    adc  dx, [bp+si-62]
+    mov  [bp+si-64], ax
+    mov  [bp+si-62], dx
+    mov  cl, [cs:.qr_tbl+bx+1]
+    xor  ch, ch
+    mov  di, cx
+    xor  ax, [bp+di-64]
+    xor  dx, [bp+di-62]
+    xchg ax, dx                 ; rotl 16
+    mov  cx, 4
+.r12:
+    mov  si, ax
+    shr  si, 1
+    rcr  dx, 1
+    rcr  ax, 1
+    loop .r12                   ; rotl 12
+    mov  [bp+di-64], ax
+    mov  [bp+di-62], dx
+    ; Step 3: a += b; d ^= a; d <<<= 8
+    mov  cl, [cs:.qr_tbl+bx+0]
+    xor  ch, ch
+    mov  si, cx
+    add  ax, [bp+si-64]
+    adc  dx, [bp+si-62]
+    mov  [bp+si-64], ax
+    mov  [bp+si-62], dx
+    mov  cl, [cs:.qr_tbl+bx+3]
+    xor  ch, ch
+    mov  di, cx
+    xor  ax, [bp+di-64]
+    xor  dx, [bp+di-62]
+    xchg al, ah
+    xchg dl, dh
+    xchg dl, al                 ; rotl 8
+    mov  [bp+di-64], ax
+    mov  [bp+di-62], dx
+    ; Step 4: c += d; b ^= c; b <<<= 7 (= rotl 8 + rotr 1)
+    mov  cl, [cs:.qr_tbl+bx+2]
+    xor  ch, ch
+    mov  si, cx
+    add  ax, [bp+si-64]
+    adc  dx, [bp+si-62]
+    mov  [bp+si-64], ax
+    mov  [bp+si-62], dx
+    mov  cl, [cs:.qr_tbl+bx+1]
+    xor  ch, ch
+    mov  di, cx
+    xor  ax, [bp+di-64]
+    xor  dx, [bp+di-62]
+    xchg al, ah
+    xchg dl, dh
+    xchg dl, al                 ; rotl 8
+    mov  si, ax
+    shr  si, 1
+    rcr  dx, 1
+    rcr  ax, 1                  ; rotl 7
+    mov  [bp+di-64], ax
+    mov  [bp+di-62], dx
+    add  word [bp-68], 4
+    cmp  word [bp-68], 32
+    jae  .qr_done
+    jmp  near .qr_lp
+.qr_done:
+    dec  word [bp-66]
+    jz   .rounds_done
+    jmp  near .dbl_lp
+.rounds_done:
+    xor  si, si
+.add_out:
+    mov  bx, [bp+8]
+    mov  ax, [bp+si-64]
+    mov  dx, [bp+si-62]
+    add  ax, [es:bx+si]
+    adc  dx, [es:bx+si+2]
+    mov  bx, [bp+4]
+    mov  [es:bx+si], ax
+    mov  [es:bx+si+2], dx
+    add  si, 4
+    cmp  si, 64
+    jb   .add_out
+    pop  di
+    pop  si
+    mov  sp, bp
+    pop  bp
+    ret
+.qr_tbl:
+    db  0, 16, 32, 48
+    db  4, 20, 36, 52
+    db  8, 24, 40, 56
+    db 12, 28, 44, 60
+    db  0, 20, 40, 60
+    db  4, 24, 44, 48
+    db  8, 28, 32, 52
+    db 12, 16, 36, 56
+"#
+        }
+        // fn x25519_gf_mul_asm(o_ptr: *mut i64, a_ptr: *const i64, b_ptr: *const i64)
+        // [bp+12]=o, [bp+8]=a, [bp+4]=b (each [i64; 16] = 128 B in ES).
+        // Pure-8086 GF(2^255-19) multiply + reduce + 2x carry using native 16x16 MUL.
+        "x25519_gf_mul_asm" => {
+            r#"__imp_x25519_gf_mul_asm:
+    push bp
+    mov  bp, sp
+    sub  sp, 272                ; [bp-248..0]=t[31] (i64), [bp-250]=i8, [bp-252]=j8, [bp-254]=alo, [bp-256]=ahi, [bp-258]=aneg, [bp-260]=pneg, [bp-268..260]=prod64
+    push si
+    push di
+    cld
+    ; Zero t[0..31] (124 words) on SS stack
+    push es
+    push ss
+    pop  es
+    lea  di, [bp-248]
+    xor  ax, ax
+    mov  cx, 124
+    rep  stosw
+    pop  es
+    mov  word [bp-250], 0
+.i_lp:
+    mov  si, [bp+8]
+    add  si, [bp-250]
+    mov  ax, [es:si]
+    mov  dx, [es:si+2]
+    mov  bx, ax
+    or   bx, dx
+    jnz  .a_nz
+    jmp  near .next_i
+.a_nz:
+    xor  bx, bx
+    test dx, dx
+    jns  .a_pos
+    inc  bx
+    not  ax
+    not  dx
+    add  ax, 1
+    adc  dx, 0
+.a_pos:
+    mov  [bp-254], ax           ; a_lo
+    mov  [bp-256], dx           ; a_hi
+    mov  [bp-258], bx           ; a_neg
+    mov  word [bp-252], 0
+.j_lp:
+    mov  si, [bp+4]
+    add  si, [bp-252]
+    mov  bx, [es:si]
+    mov  cx, [es:si+2]
+    mov  ax, bx
+    or   ax, cx
+    jnz  .b_nz
+    jmp  near .next_j
+.b_nz:
+    mov  ax, [bp-258]
+    test cx, cx
+    jns  .b_pos
+    xor  ax, 1
+    not  bx
+    not  cx
+    add  bx, 1
+    adc  cx, 0
+.b_pos:
+    mov  [bp-260], ax           ; p_neg
+    mov  di, [bp-250]
+    add  di, [bp-252]           ; di = (i+j)*8
+    ; Fast path: a_hi == 0 && b_hi == 0 -> single 16x16 hardware MUL!
+    mov  ax, [bp-256]
+    or   ax, cx
+    jnz  .mul_full
+    mov  ax, [bp-254]
+    mul  bx                     ; DX:AX = a_lo * b_lo
+    cmp  word [bp-260], 0
+    jne  .sub_fast
+    add  [bp+di-248], ax
+    adc  [bp+di-246], dx
+    adc  word [bp+di-244], 0
+    adc  word [bp+di-242], 0
+    jmp  near .next_j
+.sub_fast:
+    sub  [bp+di-248], ax
+    sbb  [bp+di-246], dx
+    sbb  word [bp+di-244], 0
+    sbb  word [bp+di-242], 0
+    jmp  near .next_j
+.mul_full:
+    ; Exact 32x32 -> 64 product in [bp-268..260]
+    xor  ax, ax
+    mov  [bp-264], ax
+    mov  [bp-262], ax
+    mov  ax, [bp-254]
+    mul  bx                     ; a_lo * b_lo
+    mov  [bp-268], ax
+    mov  [bp-266], dx
+    test cx, cx
+    jz   .no_bhi
+    mov  ax, [bp-254]
+    mul  cx                     ; a_lo * b_hi
+    add  [bp-266], ax
+    adc  [bp-264], dx
+    adc  word [bp-262], 0
+.no_bhi:
+    mov  ax, [bp-256]
+    test ax, ax
+    jz   .no_ahi
+    mul  bx                     ; a_hi * b_lo
+    add  [bp-266], ax
+    adc  [bp-264], dx
+    adc  word [bp-262], 0
+    test cx, cx
+    jz   .no_ahi
+    mov  ax, [bp-256]
+    mul  cx                     ; a_hi * b_hi
+    add  [bp-264], ax
+    adc  [bp-262], dx
+.no_ahi:
+    mov  ax, [bp-268]
+    mov  dx, [bp-266]
+    mov  bx, [bp-264]
+    mov  cx, [bp-262]
+    cmp  word [bp-260], 0
+    jne  .sub_full
+    add  [bp+di-248], ax
+    adc  [bp+di-246], dx
+    adc  [bp+di-244], bx
+    adc  [bp+di-242], cx
+    jmp  short .next_j
+.sub_full:
+    sub  [bp+di-248], ax
+    sbb  [bp+di-246], dx
+    sbb  [bp+di-244], bx
+    sbb  [bp+di-242], cx
+.next_j:
+    add  word [bp-252], 8
+    cmp  word [bp-252], 128
+    jae  .next_i
+    jmp  near .j_lp
+.next_i:
+    add  word [bp-250], 8
+    cmp  word [bp-250], 128
+    jae  .fold_start
+    jmp  near .i_lp
+.fold_start:
+    ; Fold t[i] += 38 * t[i+16] for i = 0..14 (i8 = 0..112 step 8)
+    xor  si, si
+    mov  bx, 38
+.fold_lp:
+    mov  ax, [bp+si-120]        ; t[i+16].w0 (-248 + 128 = -120)
+    mul  bx
+    add  [bp+si-248], ax
+    adc  [bp+si-246], dx
+    adc  word [bp+si-244], 0
+    adc  word [bp+si-242], 0
+    mov  ax, [bp+si-118]        ; t[i+16].w1
+    mul  bx
+    add  [bp+si-246], ax
+    adc  [bp+si-244], dx
+    adc  word [bp+si-242], 0
+    mov  ax, [bp+si-116]        ; t[i+16].w2
+    mul  bx
+    add  [bp+si-244], ax
+    adc  [bp+si-242], dx
+    mov  ax, [bp+si-114]        ; t[i+16].w3
+    mul  bx
+    add  [bp+si-242], ax
+    add  si, 8
+    cmp  si, 120
+    jb   .fold_lp
+    ; Two passes of car25519 on t[0..16]
+    mov  cx, 2
+.car_pass:
+    xor  si, si
+.car_i:
+    ; c = t[i] >> 16 (signed): w0=t.w1, w1=t.w2, w2=t.w3, w3=sign(t.w3)
+    mov  bx, [bp+si-246]
+    mov  di, [bp+si-244]
+    mov  ax, [bp+si-242]
+    cwd                         ; DX = sign_ext(t.w3)
+    mov  word [bp+si-246], 0
+    mov  word [bp+si-244], 0
+    mov  word [bp+si-242], 0
+    cmp  si, 120
+    je   .car_wrap
+    add  [bp+si-240], bx
+    adc  [bp+si-238], di
+    adc  [bp+si-236], ax
+    adc  [bp+si-234], dx
+    add  si, 8
+    jmp  short .car_i
+.car_wrap:
+    ; t[0] += 38 * c  (c in DX:AX:DI:BX)
+    push cx
+    mov  cx, 38
+    push ax
+    push dx
+    mov  ax, bx
+    mul  cx
+    add  [bp-248], ax
+    adc  [bp-246], dx
+    adc  word [bp-244], 0
+    adc  word [bp-242], 0
+    mov  ax, di
+    mul  cx
+    add  [bp-246], ax
+    adc  [bp-244], dx
+    adc  word [bp-242], 0
+    pop  di                     ; c.w3
+    pop  ax                     ; c.w2
+    mul  cx
+    add  [bp-244], ax
+    adc  [bp-242], dx
+    mov  ax, di
+    mul  cx
+    add  [bp-242], ax
+    pop  cx
+    loop .car_pass
+    ; Copy t[0..16] (128 bytes) to [es:o_ptr]
+    mov  di, [bp+12]
+    xor  si, si
+.cp_out:
+    mov  ax, [bp+si-248]
+    mov  [es:di], ax
+    add  si, 2
+    add  di, 2
+    cmp  si, 128
+    jb   .cp_out
+    pop  di
+    pop  si
+    mov  sp, bp
+    pop  bp
+    ret
+"#
+        }
         _ => return None,
-    })
+    }))
 }
 
 /// Host imports for `OutputFormat::Elks` (ELKS Linux-8086 `INT 80h` ABI + shared far-RAM/math helpers).
@@ -2712,7 +3605,7 @@ pub fn emit_import(name: &str, format: OutputFormat) -> Option<&'static str> {
 /// In ELKS separate I&D executables, `DS == SS` points to our data segment
 /// (containing `__mem_seg`, `__elks_init_sp`, and the 512-byte `__elks_buf`
 /// syscall bounce buffer) while `ES` holds `[__mem_seg]` (the 64 KB WASM linear memory).
-fn emit_elks_import(name: &str) -> Option<&'static str> {
+fn emit_elks_import(name: &str) -> Option<Cow<'static, str>> {
     // Pure hardware/memory-model-independent helpers shared with DOS.
     if matches!(
         name,
@@ -2724,11 +3617,40 @@ fn emit_elks_import(name: &str) -> Option<&'static str> {
             | "write_bytes_far"
             | "linear_seg"
             | "fix16_mul"
+            | "dot_i8_far"
+            | "i8_saxpy_far"
+            | "q8_quantize"
+            | "sha256_compress_asm"
+            | "chacha20_block_asm"
+            | "x25519_gf_mul_asm"
     ) {
         return emit_import(name, OutputFormat::Exe);
     }
 
-    Some(match name {
+    // Q4/Q8 LUT matmul kernels: identical 8086 inner loops, using ELKS `SYS_fmemalloc`
+    // and `SS` (= ELKS DS) for the lazily-allocated LUT segment globals.
+    if name == "q4_matmul_far" {
+        let dos_src = emit_import("q4_matmul_far", OutputFormat::Exe)?;
+        let elks_src = dos_src
+            .replace(
+                "    mov  bx, 576                ; 576 paragraphs = 9216 bytes (8192 LUT + 1024 x_base)\n    mov  ah, 0x48\n    int  0x21\n    jnc  .q4_alloc_ok\n    jmp  near __oom\n.q4_alloc_ok:\n    mov  [cs:__q4_seg], ax",
+                "    mov  ax, 82\n    mov  bx, 576                ; 576 paragraphs = 9216 bytes (8192 LUT + 1024 x_base)\n    mov  cx, __q4_seg\n    int  0x80\n    test ax, ax\n    jns  .q4_alloc_ok\n    jmp  near __oom\n.q4_alloc_ok:\n    mov  ax, [__q4_seg]",
+            )
+            .replace("[cs:__", "[ss:__");
+        return Some(Cow::Owned(elks_src));
+    }
+    if name == "q8_matmul_far" {
+        let dos_src = emit_import("q8_matmul_far", OutputFormat::Exe)?;
+        let elks_src = dos_src
+            .replace(
+                "    mov  bx, 129                ; 129 paragraphs = 2064 bytes (1024 LUT + 1024 x2 + 16 scratch)\n    mov  ah, 0x48\n    int  0x21\n    jnc  .qsq_alloc_ok\n    jmp  near __oom\n.qsq_alloc_ok:\n    mov  [cs:__qsq_seg], ax",
+                "    mov  ax, 82\n    mov  bx, 129                ; 129 paragraphs = 2064 bytes (1024 LUT + 1024 x2 + 16 scratch)\n    mov  cx, __qsq_seg\n    int  0x80\n    test ax, ax\n    jns  .qsq_alloc_ok\n    jmp  near __oom\n.qsq_alloc_ok:\n    mov  ax, [__qsq_seg]",
+            )
+            .replace("[cs:__", "[ss:__");
+        return Some(Cow::Owned(elks_src));
+    }
+
+    Some(Cow::Borrowed(match name {
         // fn exit(code: i32) -> !   [bp+4] = code
         "exit" => {
             r#"__imp_exit:
@@ -3361,5 +4283,5 @@ fn emit_elks_import(name: &str) -> Option<&'static str> {
 "#
         }
         _ => return None,
-    })
+    }))
 }

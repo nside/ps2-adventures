@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "web86"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "100% on-device Intel 8086 web browser for ELKS Linux-8086 (HTTP/1.1, native TLS 1.3, Gopher, streaming gzip & HTML/forms, 80x25 ANSI TUI)"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["8086", "elks", "browser", "tls13", "no-std"]
+categories = ["command-line-utilities", "web-programming::http-client", "no-std"]
+
+[package.metadata.wasm86]
+stack-size = 16384
+
+[dependencies]
+wasm86-sdk = { path = "../../wasm86/sdk" }
+tls86 = { path = "../tls86", features = ["asm-crypto"] }
+web86-browser = { path = "../browser" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

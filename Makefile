@@ -24,12 +24,16 @@ UPLINK_SRC := uplink/Cargo.toml uplink/src/main.rs \
               $(shell find uplink/ps2-link uplink/ps2-mcp -name '*.rs' -o -name '*.asm' -o -name Cargo.toml)
 SLIP_SRC   := slip/Cargo.toml $(shell find slip/src slip/tests -name '*.rs')
 WASM86_SRC := $(shell find wasm86/compiler wasm86/sdk wasm86/examples -name target -prune -o \( -name '*.rs' -o -name '*.toml' \) -print)
-RUST_DEMOS := hello sysinfo fire snake chip8 gpt train86 raycast mandel selftest
+RUST_DEMOS := hello sysinfo fire snake chip8 gpt train86 raycast mandel selftest gfx_demo
 RUST_COMS  := $(RUST_DEMOS:%=$(BUILD_DIR)/wasm86/%.com)
-# Python with the `unicorn` package, for the off-hardware DOS harness
+ELKS_WEB   := $(BUILD_DIR)/elks/web
+ELKS_SSH86 := $(BUILD_DIR)/elks/ssh86
+ELKS_CHAT86 := $(BUILD_DIR)/elks/chat86
+ELKS_GPT   := $(BUILD_DIR)/elks/gpt
+# Python with the `unicorn` package, for the off-hardware DOS/ELKS harness
 UNICORN_PY ?= python3
 
-.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 imgboot test-imgboot slip test-slip demos rust-demos rust-selftest mcp test e2e emu-start emu-stop emu-status
+.PHONY: all hdd sync-hdd uplink run run-floppy clean mon25 imgboot test-imgboot slip test-slip demos rust-demos rust-selftest web86 ssh86 chat86 elks-gpt elks-bins test-web86 test-ssh86 test-chat86 test-elks mcp test e2e emu-start emu-stop emu-status
 
 all: $(HELLO_COM) $(BACKUP_COM) $(MON25_COM) $(IMGBOOT_COM) $(UPLINK_BIN) $(SLIP_BIN) sync-hdd
 
@@ -98,6 +102,41 @@ rust-demos: $(RUST_COMS)
 # run natively; any difference is a wasm86 miscompile.
 rust-selftest:
 	NASM=$(NASM) $(MAKE) -C wasm86 selftest CARGO=$(CARGO) UNICORN_PY=$(UNICORN_PY)
+
+# On-device 8086 ELKS Linux-8086 Rust Internet & AI suite (web86, ssh86, chat86, gpt)
+$(ELKS_WEB): $(WASM86_BIN)
+	mkdir -p $(BUILD_DIR)/elks
+	NASM=$(NASM) $(WASM86_BIN) --format elks --no-mem-bounds web86/elks-bin -o $@
+
+$(ELKS_SSH86): $(WASM86_BIN)
+	mkdir -p $(BUILD_DIR)/elks
+	NASM=$(NASM) $(WASM86_BIN) --format elks --no-mem-bounds web86/ssh86 -o $@
+
+$(ELKS_CHAT86): $(WASM86_BIN)
+	mkdir -p $(BUILD_DIR)/elks
+	NASM=$(NASM) $(WASM86_BIN) --format elks --no-mem-bounds web86/chat86 -o $@
+
+$(ELKS_GPT): $(WASM86_BIN)
+	mkdir -p $(BUILD_DIR)/elks
+	NASM=$(NASM) $(WASM86_BIN) --format elks wasm86/examples/elks_gpt -o $@
+
+web86: $(ELKS_WEB)
+ssh86: $(ELKS_SSH86)
+chat86: $(ELKS_CHAT86)
+elks-gpt: $(ELKS_GPT)
+elks-bins: $(ELKS_WEB) $(ELKS_SSH86) $(ELKS_CHAT86) $(ELKS_GPT)
+
+test-web86: $(ELKS_WEB)
+	$(UNICORN_PY) scripts/test_web86_elks.py
+
+test-ssh86: $(ELKS_SSH86)
+	$(UNICORN_PY) scripts/test_ssh86_elks.py
+
+test-chat86: $(ELKS_CHAT86)
+	$(UNICORN_PY) scripts/test_chat86_elks.py
+
+test-elks: elks-bins test-web86 test-ssh86 test-chat86
+	$(UNICORN_PY) wasm86/tools/elks-emu.py --stats $(ELKS_GPT) -- -n 16 -t 7 -s 42
 
 # One cargo workspace builds ps2-uplink, ps2-mon and ps2-mcp together
 $(UPLINK_BIN) $(MCP_BIN) $(MON_BIN): $(UPLINK_SRC)

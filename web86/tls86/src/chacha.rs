@@ -2,6 +2,7 @@
 
 const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
+#[cfg(not(all(feature = "asm-crypto", target_arch = "wasm32")))]
 const QR_IDX: [[u8; 4]; 8] = [
     [0, 4, 8, 12],
     [1, 5, 9, 13],
@@ -46,41 +47,55 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
     state[14] = read_u32_le(nonce, 4);
     state[15] = read_u32_le(nonce, 8);
 
-    let mut w = state;
-    for _ in 0..10 {
-        for q in &QR_IDX {
-            let (ia, ib, ic, id) = (q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize);
-            let mut a = w[ia];
-            let mut b = w[ib];
-            let mut c = w[ic];
-            let mut d = w[id];
-
-            a = a.wrapping_add(b);
-            d ^= a;
-            d = d.rotate_left(16);
-            c = c.wrapping_add(d);
-            b ^= c;
-            b = b.rotate_left(12);
-            a = a.wrapping_add(b);
-            d ^= a;
-            d = d.rotate_left(8);
-            c = c.wrapping_add(d);
-            b ^= c;
-            b = b.rotate_left(7);
-
-            w[ia] = a;
-            w[ib] = b;
-            w[ic] = c;
-            w[id] = d;
+    #[cfg(all(feature = "asm-crypto", target_arch = "wasm32"))]
+    {
+        #[link(wasm_import_module = "wasm86")]
+        extern "C" {
+            fn chacha20_block_asm(state_ptr: *const u32, out_ptr: *mut u8);
         }
+        let mut out = [0u8; 64];
+        unsafe { chacha20_block_asm(state.as_ptr(), out.as_mut_ptr()) };
+        out
     }
 
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        let word = w[i].wrapping_add(state[i]);
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    #[cfg(not(all(feature = "asm-crypto", target_arch = "wasm32")))]
+    {
+        let mut w = state;
+        for _ in 0..10 {
+            for q in &QR_IDX {
+                let (ia, ib, ic, id) = (q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize);
+                let mut a = w[ia];
+                let mut b = w[ib];
+                let mut c = w[ic];
+                let mut d = w[id];
+
+                a = a.wrapping_add(b);
+                d ^= a;
+                d = d.rotate_left(16);
+                c = c.wrapping_add(d);
+                b ^= c;
+                b = b.rotate_left(12);
+                a = a.wrapping_add(b);
+                d ^= a;
+                d = d.rotate_left(8);
+                c = c.wrapping_add(d);
+                b ^= c;
+                b = b.rotate_left(7);
+
+                w[ia] = a;
+                w[ib] = b;
+                w[ic] = c;
+                w[id] = d;
+            }
+        }
+
+        let mut out = [0u8; 64];
+        for i in 0..16 {
+            let word = w[i].wrapping_add(state[i]);
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
     }
-    out
 }
 
 /// XORs `data` in place with ChaCha20 keystream starting at `byte_offset` from `initial_counter`.
@@ -191,48 +206,42 @@ impl Poly1305 {
         let t2 = read_u32_le(block, 8);
         let t3 = read_u32_le(block, 12);
 
-        let h0 = (self.h[0] + (t0 & 0x03ff_ffff)) as u64;
-        let h1 = (self.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff)) as u64;
-        let h2 = (self.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff)) as u64;
-        let h3 = (self.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff)) as u64;
-        let h4 = (self.h[4] + ((t3 >> 8) | hibit)) as u64;
+        let h = [
+            (self.h[0] + (t0 & 0x03ff_ffff)) as u64,
+            (self.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff)) as u64,
+            (self.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff)) as u64,
+            (self.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff)) as u64,
+            (self.h[4] + ((t3 >> 8) | hibit)) as u64,
+        ];
 
-        let r0 = self.r[0] as u64;
-        let r1 = self.r[1] as u64;
-        let r2 = self.r[2] as u64;
-        let r3 = self.r[3] as u64;
-        let r4 = self.r[4] as u64;
-        let s1 = self.s[0] as u64;
-        let s2 = self.s[1] as u64;
-        let s3 = self.s[2] as u64;
-        let s4 = self.s[3] as u64;
+        // Compact 5x5 loop avoids 25 unrolled u64 multiplies (~4 KB smaller on 8086).
+        let mut d = [0u64; 5];
+        for (i, di) in d.iter_mut().enumerate() {
+            let mut acc = 0u64;
+            for (j, &hj) in h.iter().enumerate() {
+                let coeff = if j <= i {
+                    self.r[i - j] as u64
+                } else {
+                    self.s[4 + i - j] as u64
+                };
+                acc += hj * coeff;
+            }
+            *di = acc;
+        }
 
-        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        let mut c = 0u64;
+        let mut nh = [0u32; 5];
+        for (di, nhi) in d.iter().zip(nh.iter_mut()) {
+            let v = *di + c;
+            *nhi = (v as u32) & 0x03ff_ffff;
+            c = v >> 26;
+        }
 
-        let mut c = d0 >> 26;
-        let mut nh0 = (d0 as u32) & 0x03ff_ffff;
-        d1 += c;
-        c = d1 >> 26;
-        let mut nh1 = (d1 as u32) & 0x03ff_ffff;
-        d2 += c;
-        c = d2 >> 26;
-        let nh2 = (d2 as u32) & 0x03ff_ffff;
-        d3 += c;
-        c = d3 >> 26;
-        let nh3 = (d3 as u32) & 0x03ff_ffff;
-        d4 += c;
-        c = d4 >> 26;
-        let nh4 = (d4 as u32) & 0x03ff_ffff;
+        let h0_wide = (nh[0] as u64) + c * 5;
+        nh[0] = (h0_wide as u32) & 0x03ff_ffff;
+        nh[1] += (h0_wide >> 26) as u32;
 
-        let h0_wide = (nh0 as u64) + c * 5;
-        nh0 = (h0_wide as u32) & 0x03ff_ffff;
-        nh1 += (h0_wide >> 26) as u32;
-
-        self.h = [nh0, nh1, nh2, nh3, nh4];
+        self.h = nh;
     }
 
     /// Finalizes the Poly1305 authenticator and returns the 16-byte tag.

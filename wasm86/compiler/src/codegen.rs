@@ -28,7 +28,7 @@ use std::fmt::Write as _;
 
 use crate::runtime::{
     adapt_import_for_far_call, elks_multiseg_entry, emit_import, COM_PREAMBLE, DOS_RUNTIME_HEAD,
-    ELKS_DATA_PREAMBLE, ELKS_MULTISEG_INIT, ELKS_PREAMBLE, EXE_PREAMBLE, RUNTIME_MATH,
+    ELKS_DATA_PREAMBLE, ELKS_MULTISEG_INIT, ELKS_PREAMBLE, EXE_MULTISEG_INIT, EXE_PREAMBLE, RUNTIME_MATH,
 };
 use crate::wasm::*;
 use crate::OutputFormat;
@@ -197,7 +197,12 @@ enum Cmp64Kind {
     GeU,
 }
 
-pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<String, String> {
+pub fn translate(
+    m: &Module,
+    peephole: bool,
+    format: OutputFormat,
+    mem_bounds: bool,
+) -> Result<String, String> {
     if m.mem_min_pages > 1 {
         return Err(format!(
             "module requests {} WASM memory pages ({} KB), but 8086 linear segment holds at most 1 page (64 KB). \
@@ -273,14 +278,17 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
     for (def_idx, body) in m.funcs.iter().enumerate() {
         let func_idx = (m.imports.len() + def_idx) as u32;
         let mut body_asm = String::new();
-        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, false)?;
+        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, false, mem_bounds)?;
         let final_body = if peephole { crate::peephole::optimize(&body_asm) } else { body_asm };
         total_est_code += estimate_asm_bytes(&final_body);
         func_bodies.push(final_body);
     }
 
     if format == OutputFormat::Elks && total_est_code > 56_000 {
-        return emit_elks_multiseg(m, entry_idx, &used_imports, peephole);
+        return emit_elks_multiseg(m, entry_idx, &used_imports, peephole, mem_bounds);
+    }
+    if format == OutputFormat::Exe && total_est_code > 62_000 {
+        return emit_exe_multiseg(m, entry_idx, &used_imports, peephole, mem_bounds);
     }
 
     let mut asm = String::with_capacity(64 * 1024);
@@ -312,7 +320,7 @@ pub fn translate(m: &Module, peephole: bool, format: OutputFormat) -> Result<Str
 
     // Emit the referenced host functions
     for name in &used_imports {
-        asm.push_str(emit_import(name, format).unwrap());
+        asm.push_str(emit_import(name, format).unwrap().as_ref());
         asm.push('\n');
     }
 
@@ -621,6 +629,7 @@ fn emit_elks_multiseg(
     entry_idx: u32,
     used_imports: &BTreeSet<String>,
     peephole: bool,
+    mem_bounds: bool,
 ) -> Result<String, String> {
     const MAX_ELKS_CODE_SEGS: usize = 4; // ELKS MAX_SEGS = 5 (4 code + 1 data)
 
@@ -630,38 +639,62 @@ fn emit_elks_multiseg(
     for (def_idx, body) in m.funcs.iter().enumerate() {
         let func_idx = (m.imports.len() + def_idx) as u32;
         let mut body_asm = String::new();
-        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, true)?;
+        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, true, mem_bounds)?;
         let final_body = if peephole { crate::peephole::optimize(&body_asm) } else { body_asm };
         func_ests.push(estimate_asm_bytes(&final_body));
         func_bodies.push(final_body);
     }
 
-    // Greedy bin-pack functions across 2..=4 code segments using our upper-bound byte estimator.
-    let pack = |seg0_cap: usize, seg_cap: usize| -> Option<(usize, Vec<usize>)> {
-        let mut seg_of = vec![0usize; func_bodies.len()];
-        let mut cur_seg = 0usize;
-        let mut cur_used = 7500usize; // seg 0 overhead: entry + RUNTIME_MATH + imports + far trampolines + __init_data
-        for (i, &est) in func_ests.iter().enumerate() {
-            let cap = if cur_seg == 0 { seg0_cap } else { seg_cap };
-            if est > seg_cap {
-                return None;
-            }
-            if cur_used + est > cap {
-                cur_seg += 1;
-                if cur_seg >= MAX_ELKS_CODE_SEGS {
-                    return None;
-                }
-                cur_used = 32; // __trap_s{k} stub
-            }
-            seg_of[i] = cur_seg;
-            cur_used += est;
+    // Estimate segment 0 fixed preamble (startup + RUNTIME_MATH + used imports + far trampolines).
+    let mut seg0_overhead: usize = estimate_asm_bytes(RUNTIME_MATH) + 1200;
+    for name in used_imports {
+        if let Some(raw) = emit_import(name, OutputFormat::Elks) {
+            seg0_overhead += estimate_asm_bytes(raw.as_ref());
         }
-        Some(((cur_seg + 1).max(2), seg_of))
+    }
+
+    // Balanced LPT bin-packing across 2..=4 code segments: sorts functions largest-first
+    // and places each into the least-loaded segment so all segments stay balanced well under 64 KB.
+    let pack = |seg_cap: usize, scale_pct: usize| -> Option<(usize, Vec<usize>)> {
+        let mut order: Vec<usize> = (0..func_ests.len()).collect();
+        order.sort_by(|&a, &b| func_ests[b].cmp(&func_ests[a]));
+        for k in 2..=MAX_ELKS_CODE_SEGS {
+            let mut used = vec![32usize; k];
+            used[0] = seg0_overhead * scale_pct / 100;
+            let mut seg_of = vec![0usize; func_ests.len()];
+            let mut ok = true;
+            for &i in &order {
+                let est = func_ests[i] * scale_pct / 100;
+                // Pick the segment with the largest remaining headroom (`seg_cap - used[s]`).
+                let best = (0..k).filter(|&s| used[s] + est <= seg_cap).max_by_key(|&s| seg_cap - used[s]);
+                if let Some(s) = best {
+                    used[s] += est;
+                    seg_of[i] = s;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some((k, seg_of));
+            }
+        }
+        None
     };
 
-    let (num_segs, mut seg_of) = pack(60_000, 62_000).or_else(|| pack(63_500, 64_800)).ok_or_else(|| {
-        "ELKS program exceeds 4-segment (256 KB) multi-segment code limit (MAX_SEGS=5)".to_string()
-    })?;
+    let total_est: usize = func_ests.iter().sum();
+    let max_est: usize = func_ests.iter().copied().max().unwrap_or(0);
+    let (num_segs, mut seg_of) = pack(62_000, 100)
+        .or_else(|| pack(63_500, 90))
+        .or_else(|| pack(64_200, 80))
+        .or_else(|| pack(64_800, 72))
+        .or_else(|| pack(65_000, 66))
+        .ok_or_else(|| {
+            format!(
+                "ELKS program exceeds 4-segment (256 KB) multi-segment code limit (MAX_SEGS=5; est total={total_est} B across {} funcs, largest={max_est} B)",
+                func_ests.len()
+            )
+        })?;
 
     // Ensure every segment 0..num_segs has at least one byte (required by OS/2 NE loader).
     if num_segs == 2 && !seg_of.contains(&1) && !seg_of.is_empty() {
@@ -798,7 +831,7 @@ fn emit_elks_multiseg(
 
     for name in used_imports {
         let raw = emit_import(name, OutputFormat::Elks).unwrap();
-        asm.push_str(&adapt_import_for_far_call(raw));
+        asm.push_str(&adapt_import_for_far_call(raw.as_ref()));
         asm.push('\n');
     }
 
@@ -912,6 +945,265 @@ fn emit_elks_multiseg(
     Ok(asm)
 }
 
+/// Emits a multi-segment DOS MZ `.EXE` executable (`2..=8` code segments up to 512 KB)
+/// using standard DOS MZ header relocations to patch `__cs_table` in `text0` (`DS = CS0`)
+/// and far calls (`call far [__fptr_*]`) across code segments.
+fn emit_exe_multiseg(
+    m: &Module,
+    entry_idx: u32,
+    used_imports: &BTreeSet<String>,
+    peephole: bool,
+    mem_bounds: bool,
+) -> Result<String, String> {
+    const MAX_EXE_CODE_SEGS: usize = 8; // up to 512 KB code (bounded by 640 KB DOS RAM)
+
+    let mut lbl_counter: u32 = 1;
+    let mut func_bodies: Vec<String> = Vec::with_capacity(m.funcs.len());
+    let mut func_ests: Vec<usize> = Vec::with_capacity(m.funcs.len());
+    for (def_idx, body) in m.funcs.iter().enumerate() {
+        let func_idx = (m.imports.len() + def_idx) as u32;
+        let mut body_asm = String::new();
+        emit_function(&mut body_asm, m, func_idx, body, &mut lbl_counter, true, mem_bounds)?;
+        let final_body = if peephole { crate::peephole::optimize(&body_asm) } else { body_asm };
+        func_ests.push(estimate_asm_bytes(&final_body));
+        func_bodies.push(final_body);
+    }
+
+    let table_entries = build_table_entries(m);
+    let table_len = table_entries.len();
+
+    // Segment 0 holds startup + runtime vars + __cs_table + far pointer table +
+    // indirect tables + globals + RUNTIME_MATH + DOS imports + far trampolines + __init_data.
+    let mut seg0_overhead: usize = estimate_asm_bytes(RUNTIME_MATH)
+        + 1600
+        + (m.funcs.len() + used_imports.len() + table_len + 16) * 4
+        + table_len * 2
+        + m.globals.len() * 8;
+    for name in used_imports {
+        if let Some(raw) = emit_import(name, OutputFormat::Exe) {
+            seg0_overhead += estimate_asm_bytes(raw.as_ref());
+        }
+    }
+
+    let pack = |seg_cap: usize, scale_pct: usize| -> Option<(usize, Vec<usize>)> {
+        let mut order: Vec<usize> = (0..func_ests.len()).collect();
+        order.sort_by(|&a, &b| func_ests[b].cmp(&func_ests[a]));
+        for k in 2..=MAX_EXE_CODE_SEGS {
+            let mut used = vec![32usize; k];
+            used[0] = seg0_overhead * scale_pct / 100;
+            if used[0] > seg_cap {
+                return None;
+            }
+            let mut seg_of = vec![0usize; func_ests.len()];
+            let mut ok = true;
+            for &i in &order {
+                let est = func_ests[i] * scale_pct / 100;
+                let best = (0..k).filter(|&s| used[s] + est <= seg_cap).max_by_key(|&s| seg_cap - used[s]);
+                if let Some(s) = best {
+                    used[s] += est;
+                    seg_of[i] = s;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some((k, seg_of));
+            }
+        }
+        None
+    };
+
+    let total_est: usize = func_ests.iter().sum();
+    let max_est: usize = func_ests.iter().copied().max().unwrap_or(0);
+    let (num_segs, mut seg_of) = pack(62_000, 100)
+        .or_else(|| pack(63_500, 90))
+        .or_else(|| pack(64_200, 80))
+        .or_else(|| pack(64_800, 72))
+        .or_else(|| pack(65_000, 66))
+        .ok_or_else(|| {
+            format!(
+                "DOS .EXE program exceeds {MAX_EXE_CODE_SEGS}-segment ({} KB) multi-segment code limit (est total={total_est} B across {} funcs, largest={max_est} B)",
+                MAX_EXE_CODE_SEGS * 64,
+                func_ests.len()
+            )
+        })?;
+
+    if !seg_of.contains(&1) && !seg_of.is_empty() {
+        *seg_of.last_mut().unwrap() = 1;
+    }
+
+    let mut used_far_rt: BTreeSet<String> = BTreeSet::new();
+    let mut seg_funcs: Vec<Vec<String>> = vec![Vec::new(); num_segs];
+    for (def_idx, body) in func_bodies.into_iter().enumerate() {
+        let s = seg_of[def_idx];
+        if s == 0 {
+            seg_funcs[0].push(body);
+        } else {
+            seg_funcs[s].push(rewrite_far_seg_body(&body, s, &mut used_far_rt));
+        }
+    }
+
+    let total_data_bytes: usize = m.data.iter().map(|s| s.bytes.len()).sum();
+    let hdr_paras = (28 + num_segs * 4).div_ceil(16);
+    let hdr_bytes = hdr_paras * 16;
+
+    let mut asm = String::with_capacity(128 * 1024);
+    writeln!(asm, "; ============================================================================").unwrap();
+    writeln!(
+        asm,
+        "; Generated by wasm86: #![no_std] Rust -> pure Intel 8086 DOS MZ .EXE ({num_segs} code segs)"
+    )
+    .unwrap();
+    writeln!(asm, "; ============================================================================").unwrap();
+    writeln!(asm, "BITS 16").unwrap();
+    writeln!(asm, "CPU 8086\n").unwrap();
+
+    // Standard DOS MZ header with `num_segs` segment relocations patching `__cs_table`.
+    writeln!(asm, "section .hdr start=0 vstart=0").unwrap();
+    writeln!(asm, "__hdr_start:").unwrap();
+    writeln!(asm, "    db \"MZ\"").unwrap();
+    writeln!(asm, "    dw __exe_size % 512                 ; bytes on last 512-byte page").unwrap();
+    writeln!(asm, "    dw (__exe_size + 511) / 512         ; total 512-byte pages").unwrap();
+    writeln!(asm, "    dw {num_segs}                                ; relocation entries").unwrap();
+    writeln!(asm, "    dw {hdr_paras}                                ; header size in paragraphs").unwrap();
+    writeln!(asm, "    dw (__stack_size + 15) / 16         ; minimum extra paragraphs (stack)").unwrap();
+    writeln!(asm, "    dw 0xFFFF                           ; maximum extra paragraphs").unwrap();
+    writeln!(asm, "    dw __stack_para                     ; initial SS (relative to load_seg)").unwrap();
+    writeln!(asm, "    dw __stack_size                     ; initial SP").unwrap();
+    writeln!(asm, "    dw 0                                ; checksum").unwrap();
+    writeln!(asm, "    dw 0                                ; initial IP (entry at text0:0000)").unwrap();
+    writeln!(asm, "    dw 0                                ; initial CS (text0)").unwrap();
+    writeln!(asm, "    dw 0x001C                           ; relocation table offset").unwrap();
+    writeln!(asm, "    dw 0                                ; overlay number").unwrap();
+    for s in 0..num_segs {
+        writeln!(asm, "    dw __cs_table + {}, 0               ; reloc seg {s}", s * 2).unwrap();
+    }
+    writeln!(asm, "    times {hdr_bytes} - ($ - $$) db 0\n").unwrap();
+
+    // Segment 0 (`text0`): entry, DOS runtime vars, __cs_table, far pointers, tables,
+    // globals, RUNTIME_MATH, far-adapted DOS imports, far trampolines, __init_data, seg-0 funcs.
+    writeln!(asm, "section text0 follows=.hdr align=16 vstart=0").unwrap();
+    writeln!(asm, "__text0_start:").unwrap();
+    asm.push_str(EXE_MULTISEG_INIT);
+    asm.push_str(DOS_RUNTIME_HEAD);
+    writeln!(asm, "align 2").unwrap();
+    writeln!(asm, "__cs_table:").unwrap();
+    for s in 0..num_segs {
+        writeln!(asm, "    dw __text{s}_para").unwrap();
+    }
+    writeln!(asm, "__far_ptr_start:").unwrap();
+    writeln!(asm, "__fptr_trap: dw __trap, 0").unwrap();
+    for name in used_imports {
+        writeln!(asm, "__fptr_imp_{name}: dw __imp_{name}, 0").unwrap();
+    }
+    for rt_name in &used_far_rt {
+        writeln!(asm, "__fptr_rt_{rt_name}: dw __far_rt_{rt_name}, 0").unwrap();
+    }
+    for (def_idx, &s) in seg_of.iter().enumerate() {
+        let func_idx = (m.imports.len() + def_idx) as u32;
+        writeln!(asm, "__fptr_func_{func_idx}: dw __func_{func_idx}, {s}").unwrap();
+    }
+    writeln!(asm, "__table_len equ {table_len}").unwrap();
+    writeln!(asm, "__table_funcs:").unwrap();
+    for entry in &table_entries {
+        match entry {
+            Some(fidx) => {
+                let s = if (*fidx as usize) < m.imports.len() {
+                    0
+                } else {
+                    seg_of[*fidx as usize - m.imports.len()]
+                };
+                writeln!(asm, "    dw {}, {s}", func_symbol(m, *fidx)).unwrap();
+            }
+            None => writeln!(asm, "    dw __trap, 0").unwrap(),
+        }
+    }
+    writeln!(asm, "__far_ptr_end:\n").unwrap();
+
+    emit_table_types_and_globals(&mut asm, m, &table_entries)?;
+
+    asm.push_str(RUNTIME_MATH);
+    asm.push('\n');
+
+    writeln!(asm, "__entry_start:").unwrap();
+    if let Some(s) = m.start_func {
+        if s != entry_idx {
+            writeln!(asm, "    call far [{}]", fptr_symbol(m, s)).unwrap();
+        }
+    }
+    writeln!(asm, "    call far [{}]", fptr_symbol(m, entry_idx)).unwrap();
+    writeln!(asm, "    ret\n").unwrap();
+
+    for name in used_imports {
+        let raw = emit_import(name, OutputFormat::Exe).unwrap();
+        asm.push_str(&adapt_import_for_far_call(raw.as_ref()));
+        asm.push('\n');
+    }
+
+    for rt_name in &used_far_rt {
+        writeln!(asm, "__far_rt_{rt_name}:\n    call __rt_{rt_name}\n    retf").unwrap();
+    }
+    asm.push('\n');
+
+    emit_init_data(&mut asm, m, total_data_bytes, OutputFormat::Exe);
+
+    for body in &seg_funcs[0] {
+        asm.push_str(body);
+    }
+    writeln!(asm, "align 16, db 0").unwrap();
+    writeln!(asm, "__text0_end:\n").unwrap();
+
+    // Code segments 1..num_segs
+    for (s, bodies) in seg_funcs.iter().enumerate().skip(1) {
+        writeln!(asm, "section text{s} follows=text{} align=16 vstart=0", s - 1).unwrap();
+        writeln!(asm, "__text{s}_start:").unwrap();
+        writeln!(asm, "__trap_s{s}:\n    jmp  far [__fptr_trap]\n").unwrap();
+        for body in bodies {
+            asm.push_str(body);
+        }
+        writeln!(asm, "align 16, db 0").unwrap();
+        writeln!(asm, "__text{s}_end:\n").unwrap();
+    }
+
+    // Active WASM init data segment
+    writeln!(asm, "section .data follows=text{} align=16 vstart=0", num_segs - 1).unwrap();
+    writeln!(asm, "__data_base:").unwrap();
+    for (di, seg) in m.data.iter().enumerate() {
+        if seg.bytes.is_empty() {
+            continue;
+        }
+        writeln!(asm, "__data_{di}:").unwrap();
+        for chunk in seg.bytes.chunks(16) {
+            let hex: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
+            writeln!(asm, "    db {}", hex.join(", ")).unwrap();
+        }
+    }
+    writeln!(asm, "align 16, db 0").unwrap();
+    writeln!(asm, "__data_end:\n").unwrap();
+
+    // Pure-scalar paragraph offsets and sizes
+    let mut sum_expr = String::new();
+    for s in 0..num_segs {
+        writeln!(asm, "__text{s}_size equ (__text{s}_end - __text{s}_start)").unwrap();
+        if s == 0 {
+            writeln!(asm, "__text0_para equ 0").unwrap();
+            sum_expr.push_str("__text0_size");
+        } else {
+            writeln!(asm, "__text{s}_para equ ({sum_expr}) >> 4").unwrap();
+            write!(sum_expr, " + __text{s}_size").unwrap();
+        }
+    }
+    writeln!(asm, "__code_total equ ({sum_expr})").unwrap();
+    writeln!(asm, "__data_size  equ (__data_end - __data_base)").unwrap();
+    writeln!(asm, "__exe_size   equ {hdr_bytes} + __code_total + __data_size").unwrap();
+    writeln!(asm, "__data_para  equ __code_total >> 4").unwrap();
+    writeln!(asm, "__stack_para equ (__code_total + __data_size) >> 4").unwrap();
+    writeln!(asm, "__stack_size equ {HW_STACK_BYTES}").unwrap();
+
+    Ok(asm)
+}
+
 fn stack_words(val_stack: &[ValType]) -> usize {
     val_stack.iter().map(|t| t.words()).sum()
 }
@@ -936,12 +1228,18 @@ fn fmt_bp(off: i32) -> String {
     }
 }
 
-/// Emits popping the `i32` base address from the 8086 stack, validating
+/// Emits popping the `i32` base address from the 8086 stack, optionally validating
 /// `u32(base) + offset + access_bytes <= 65536` (ES already holds linear memory),
 /// and setting `BX = base_lo + offset`.
-fn emit_mem_addr(asm: &mut String, offset: u32, access_bytes: u32, lbl: &mut u32) {
+fn emit_mem_addr(asm: &mut String, offset: u32, access_bytes: u32, lbl: &mut u32, mem_bounds: bool) {
     writeln!(asm, "    pop  bx").unwrap();
     writeln!(asm, "    pop  dx").unwrap();
+    if !mem_bounds {
+        if offset != 0 {
+            writeln!(asm, "    add  bx, 0x{:04X}", offset as u16).unwrap();
+        }
+        return;
+    }
     if offset > 65536 - access_bytes {
         writeln!(asm, "    jmp  near __trap").unwrap();
         return;
@@ -1035,63 +1333,40 @@ fn emit_cmp32(asm: &mut String, kind: Cmp32Kind, lbl: &mut u32) {
             writeln!(asm, "    push dx").unwrap();
             writeln!(asm, "    push ax").unwrap();
         }
-        _ => {
+        Cmp32Kind::LtU | Cmp32Kind::GtU | Cmp32Kind::LeU | Cmp32Kind::GeU => {
             let true_l = fresh_lbl(lbl);
-            let false_l = fresh_lbl(lbl);
             let done_l = fresh_lbl(lbl);
-            writeln!(asm, "    cmp  dx, cx").unwrap();
-            match kind {
-                Cmp32Kind::LtS => {
-                    writeln!(asm, "    jl   .L{true_l}").unwrap();
-                    writeln!(asm, "    jg   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    jb   .L{true_l}").unwrap();
-                }
-                Cmp32Kind::GtS => {
-                    writeln!(asm, "    jg   .L{true_l}").unwrap();
-                    writeln!(asm, "    jl   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    ja   .L{true_l}").unwrap();
-                }
-                Cmp32Kind::LeS => {
-                    writeln!(asm, "    jl   .L{true_l}").unwrap();
-                    writeln!(asm, "    jg   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    jbe  .L{true_l}").unwrap();
-                }
-                Cmp32Kind::GeS => {
-                    writeln!(asm, "    jg   .L{true_l}").unwrap();
-                    writeln!(asm, "    jl   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    jae  .L{true_l}").unwrap();
-                }
-                Cmp32Kind::LtU => {
-                    writeln!(asm, "    jb   .L{true_l}").unwrap();
-                    writeln!(asm, "    ja   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    jb   .L{true_l}").unwrap();
-                }
-                Cmp32Kind::GtU => {
-                    writeln!(asm, "    ja   .L{true_l}").unwrap();
-                    writeln!(asm, "    jb   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    ja   .L{true_l}").unwrap();
-                }
-                Cmp32Kind::LeU => {
-                    writeln!(asm, "    jb   .L{true_l}").unwrap();
-                    writeln!(asm, "    ja   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    jbe  .L{true_l}").unwrap();
-                }
-                Cmp32Kind::GeU => {
-                    writeln!(asm, "    ja   .L{true_l}").unwrap();
-                    writeln!(asm, "    jb   .L{false_l}").unwrap();
-                    writeln!(asm, "    cmp  ax, bx").unwrap();
-                    writeln!(asm, "    jae  .L{true_l}").unwrap();
-                }
-                Cmp32Kind::Eq | Cmp32Kind::Ne => unreachable!(),
-            }
-            writeln!(asm, ".L{false_l}:").unwrap();
+            writeln!(asm, "    call __rt_cmp32_u").unwrap();
+            let jcc = match kind {
+                Cmp32Kind::LtU => "jb",
+                Cmp32Kind::GtU => "ja",
+                Cmp32Kind::LeU => "jbe",
+                Cmp32Kind::GeU => "jae",
+                _ => unreachable!(),
+            };
+            writeln!(asm, "    {jcc}  .L{true_l}").unwrap();
+            writeln!(asm, "    xor  ax, ax").unwrap();
+            writeln!(asm, "    jmp  short .L{done_l}").unwrap();
+            writeln!(asm, ".L{true_l}:").unwrap();
+            writeln!(asm, "    mov  ax, 1").unwrap();
+            writeln!(asm, ".L{done_l}:").unwrap();
+            writeln!(asm, "    xor  dx, dx").unwrap();
+            writeln!(asm, "    push dx").unwrap();
+            writeln!(asm, "    push ax").unwrap();
+        }
+        Cmp32Kind::LtS | Cmp32Kind::GtS | Cmp32Kind::LeS | Cmp32Kind::GeS => {
+            let true_l = fresh_lbl(lbl);
+            let done_l = fresh_lbl(lbl);
+            writeln!(asm, "    call __rt_cmp32_s").unwrap();
+            writeln!(asm, "    cmp  al, 0").unwrap();
+            let jcc = match kind {
+                Cmp32Kind::LtS => "jl",
+                Cmp32Kind::GtS => "jg",
+                Cmp32Kind::LeS => "jle",
+                Cmp32Kind::GeS => "jge",
+                _ => unreachable!(),
+            };
+            writeln!(asm, "    {jcc}  .L{true_l}").unwrap();
             writeln!(asm, "    xor  ax, ax").unwrap();
             writeln!(asm, "    jmp  short .L{done_l}").unwrap();
             writeln!(asm, ".L{true_l}:").unwrap();
@@ -1153,6 +1428,7 @@ fn emit_function(
     body: &FunctionBody,
     lbl: &mut u32,
     far_code: bool,
+    mem_bounds: bool,
 ) -> Result<(), String> {
     let ftype =
         m.types.get(body.type_idx as usize).ok_or_else(|| format!("bad type index in func {func_idx}"))?;
@@ -1630,14 +1906,14 @@ fn emit_function(
             // ---- Linear Memory Loads ----
             Instr::I32Load(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 4, lbl);
+                emit_mem_addr(asm, off, 4, lbl, mem_bounds);
                 writeln!(asm, "    push word [es:bx+2]").unwrap();
                 writeln!(asm, "    push word [es:bx]").unwrap();
                 val_stack.push(ValType::I32);
             }
             Instr::I64Load(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 8, lbl);
+                emit_mem_addr(asm, off, 8, lbl, mem_bounds);
                 writeln!(asm, "    push word [es:bx+6]").unwrap();
                 writeln!(asm, "    push word [es:bx+4]").unwrap();
                 writeln!(asm, "    push word [es:bx+2]").unwrap();
@@ -1646,7 +1922,7 @@ fn emit_function(
             }
             Instr::I32Load8S(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 1, lbl);
+                emit_mem_addr(asm, off, 1, lbl, mem_bounds);
                 writeln!(asm, "    mov  al, [es:bx]").unwrap();
                 writeln!(asm, "    cbw").unwrap();
                 writeln!(asm, "    cwd").unwrap();
@@ -1656,7 +1932,7 @@ fn emit_function(
             }
             Instr::I32Load8U(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 1, lbl);
+                emit_mem_addr(asm, off, 1, lbl, mem_bounds);
                 writeln!(asm, "    xor  ax, ax").unwrap();
                 writeln!(asm, "    xor  dx, dx").unwrap();
                 writeln!(asm, "    mov  al, [es:bx]").unwrap();
@@ -1666,7 +1942,7 @@ fn emit_function(
             }
             Instr::I32Load16S(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 2, lbl);
+                emit_mem_addr(asm, off, 2, lbl, mem_bounds);
                 writeln!(asm, "    mov  ax, [es:bx]").unwrap();
                 writeln!(asm, "    cwd").unwrap();
                 writeln!(asm, "    push dx").unwrap();
@@ -1675,7 +1951,7 @@ fn emit_function(
             }
             Instr::I32Load16U(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 2, lbl);
+                emit_mem_addr(asm, off, 2, lbl, mem_bounds);
                 writeln!(asm, "    mov  ax, [es:bx]").unwrap();
                 writeln!(asm, "    xor  dx, dx").unwrap();
                 writeln!(asm, "    push dx").unwrap();
@@ -1684,7 +1960,7 @@ fn emit_function(
             }
             Instr::I64Load8S(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 1, lbl);
+                emit_mem_addr(asm, off, 1, lbl, mem_bounds);
                 writeln!(asm, "    mov  al, [es:bx]").unwrap();
                 writeln!(asm, "    cbw").unwrap();
                 writeln!(asm, "    cwd").unwrap();
@@ -1696,7 +1972,7 @@ fn emit_function(
             }
             Instr::I64Load8U(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 1, lbl);
+                emit_mem_addr(asm, off, 1, lbl, mem_bounds);
                 writeln!(asm, "    xor  ax, ax").unwrap();
                 writeln!(asm, "    xor  dx, dx").unwrap();
                 writeln!(asm, "    mov  al, [es:bx]").unwrap();
@@ -1708,7 +1984,7 @@ fn emit_function(
             }
             Instr::I64Load16S(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 2, lbl);
+                emit_mem_addr(asm, off, 2, lbl, mem_bounds);
                 writeln!(asm, "    mov  ax, [es:bx]").unwrap();
                 writeln!(asm, "    cwd").unwrap();
                 writeln!(asm, "    push dx").unwrap();
@@ -1719,7 +1995,7 @@ fn emit_function(
             }
             Instr::I64Load16U(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 2, lbl);
+                emit_mem_addr(asm, off, 2, lbl, mem_bounds);
                 writeln!(asm, "    mov  ax, [es:bx]").unwrap();
                 writeln!(asm, "    xor  dx, dx").unwrap();
                 writeln!(asm, "    push dx").unwrap();
@@ -1730,7 +2006,7 @@ fn emit_function(
             }
             Instr::I64Load32S(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 4, lbl);
+                emit_mem_addr(asm, off, 4, lbl, mem_bounds);
                 writeln!(asm, "    mov  cx, [es:bx]").unwrap();
                 writeln!(asm, "    mov  ax, [es:bx+2]").unwrap();
                 writeln!(asm, "    cwd").unwrap();
@@ -1742,7 +2018,7 @@ fn emit_function(
             }
             Instr::I64Load32U(off) => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                emit_mem_addr(asm, off, 4, lbl);
+                emit_mem_addr(asm, off, 4, lbl, mem_bounds);
                 writeln!(asm, "    xor  dx, dx").unwrap();
                 writeln!(asm, "    push dx").unwrap();
                 writeln!(asm, "    push dx").unwrap();
@@ -1758,7 +2034,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 writeln!(asm, "    pop  ax").unwrap();
                 writeln!(asm, "    pop  cx").unwrap();
-                emit_mem_addr(asm, off, 4, lbl);
+                emit_mem_addr(asm, off, 4, lbl, mem_bounds);
                 writeln!(asm, "    mov  [es:bx], ax").unwrap();
                 writeln!(asm, "    mov  [es:bx+2], cx").unwrap();
             }
@@ -1766,7 +2042,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 emit_pop_tmp64_a(asm);
-                emit_mem_addr(asm, off, 8, lbl);
+                emit_mem_addr(asm, off, 8, lbl, mem_bounds);
                 for k in [0usize, 2, 4, 6] {
                     writeln!(asm, "    mov  ax, [__tmp64_a+{k}]").unwrap();
                     writeln!(asm, "    mov  [es:bx+{k}], ax").unwrap();
@@ -1777,7 +2053,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 writeln!(asm, "    pop  ax").unwrap();
                 writeln!(asm, "    pop  cx").unwrap();
-                emit_mem_addr(asm, off, 1, lbl);
+                emit_mem_addr(asm, off, 1, lbl, mem_bounds);
                 writeln!(asm, "    mov  [es:bx], al").unwrap();
             }
             Instr::I32Store16(off) => {
@@ -1785,7 +2061,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 writeln!(asm, "    pop  ax").unwrap();
                 writeln!(asm, "    pop  cx").unwrap();
-                emit_mem_addr(asm, off, 2, lbl);
+                emit_mem_addr(asm, off, 2, lbl, mem_bounds);
                 writeln!(asm, "    mov  [es:bx], ax").unwrap();
             }
             Instr::I64Store8(off) => {
@@ -1793,7 +2069,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 writeln!(asm, "    pop  ax").unwrap();
                 writeln!(asm, "    add  sp, 6").unwrap();
-                emit_mem_addr(asm, off, 1, lbl);
+                emit_mem_addr(asm, off, 1, lbl, mem_bounds);
                 writeln!(asm, "    mov  [es:bx], al").unwrap();
             }
             Instr::I64Store16(off) => {
@@ -1801,7 +2077,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 writeln!(asm, "    pop  ax").unwrap();
                 writeln!(asm, "    add  sp, 6").unwrap();
-                emit_mem_addr(asm, off, 2, lbl);
+                emit_mem_addr(asm, off, 2, lbl, mem_bounds);
                 writeln!(asm, "    mov  [es:bx], ax").unwrap();
             }
             Instr::I64Store32(off) => {
@@ -1810,7 +2086,7 @@ fn emit_function(
                 writeln!(asm, "    pop  ax").unwrap();
                 writeln!(asm, "    pop  cx").unwrap();
                 writeln!(asm, "    add  sp, 4").unwrap();
-                emit_mem_addr(asm, off, 4, lbl);
+                emit_mem_addr(asm, off, 4, lbl, mem_bounds);
                 writeln!(asm, "    mov  [es:bx], ax").unwrap();
                 writeln!(asm, "    mov  [es:bx+2], cx").unwrap();
             }
@@ -1920,13 +2196,24 @@ fn emit_function(
                 let lo = (u & 0xFFFF) as u16;
                 let hi = (u >> 16) as u16;
                 emit_push_u16_const(asm, hi);
-                emit_push_u16_const(asm, lo);
+                if lo == hi {
+                    writeln!(asm, "    push ax").unwrap();
+                } else {
+                    emit_push_u16_const(asm, lo);
+                }
                 val_stack.push(ValType::I32);
             }
             Instr::I64Const(v) => {
                 let u = v as u64;
+                let mut prev: Option<u16> = None;
                 for shift in [48u32, 32, 16, 0] {
-                    emit_push_u16_const(asm, ((u >> shift) & 0xFFFF) as u16);
+                    let w = ((u >> shift) & 0xFFFF) as u16;
+                    if prev == Some(w) {
+                        writeln!(asm, "    push ax").unwrap();
+                    } else {
+                        emit_push_u16_const(asm, w);
+                        prev = Some(w);
+                    }
                 }
                 val_stack.push(ValType::I64);
             }
@@ -2207,17 +2494,13 @@ fn emit_function(
             Instr::I32Rotl => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                let lp = fresh_lbl(lbl);
-                let dn = fresh_lbl(lbl);
-                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    and  cl, 31\n    jz   .L{dn}\n.L{lp}:\n    mov  bx, dx\n    shl  bx, 1\n    rcl  ax, 1\n    rcl  dx, 1\n    dec  cl\n    jnz  .L{lp}\n.L{dn}:\n    push dx\n    push ax").unwrap();
+                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_rotl32\n    push dx\n    push ax").unwrap();
                 val_stack.push(ValType::I32);
             }
             Instr::I32Rotr => {
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I32, func_idx)?;
-                let lp = fresh_lbl(lbl);
-                let dn = fresh_lbl(lbl);
-                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    and  cl, 31\n    jz   .L{dn}\n.L{lp}:\n    mov  bx, ax\n    shr  bx, 1\n    rcr  dx, 1\n    rcr  ax, 1\n    dec  cl\n    jnz  .L{lp}\n.L{dn}:\n    push dx\n    push ax").unwrap();
+                writeln!(asm, "    pop  cx\n    pop  bx\n    pop  ax\n    pop  dx\n    call __rt_rotr32\n    push dx\n    push ax").unwrap();
                 val_stack.push(ValType::I32);
             }
 
@@ -2247,7 +2530,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 emit_pop_tmp64_b_a(asm);
-                writeln!(asm, "    mov  ax, [__tmp64_b+0]\n    add  [__tmp64_a+0], ax\n    mov  ax, [__tmp64_b+2]\n    adc  [__tmp64_a+2], ax\n    mov  ax, [__tmp64_b+4]\n    adc  [__tmp64_a+4], ax\n    mov  ax, [__tmp64_b+6]\n    adc  [__tmp64_a+6], ax").unwrap();
+                writeln!(asm, "    call __rt_add64").unwrap();
                 emit_push_tmp64_a(asm);
                 val_stack.push(ValType::I64);
             }
@@ -2255,7 +2538,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 emit_pop_tmp64_b_a(asm);
-                writeln!(asm, "    mov  ax, [__tmp64_b+0]\n    sub  [__tmp64_a+0], ax\n    mov  ax, [__tmp64_b+2]\n    sbb  [__tmp64_a+2], ax\n    mov  ax, [__tmp64_b+4]\n    sbb  [__tmp64_a+4], ax\n    mov  ax, [__tmp64_b+6]\n    sbb  [__tmp64_a+6], ax").unwrap();
+                writeln!(asm, "    call __rt_sub64").unwrap();
                 emit_push_tmp64_a(asm);
                 val_stack.push(ValType::I64);
             }
@@ -2311,9 +2594,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 emit_pop_tmp64_b_a(asm);
-                for k in [0usize, 2, 4, 6] {
-                    writeln!(asm, "    mov  ax, [__tmp64_b+{k}]\n    and  [__tmp64_a+{k}], ax").unwrap();
-                }
+                writeln!(asm, "    call __rt_and64").unwrap();
                 emit_push_tmp64_a(asm);
                 val_stack.push(ValType::I64);
             }
@@ -2321,9 +2602,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 emit_pop_tmp64_b_a(asm);
-                for k in [0usize, 2, 4, 6] {
-                    writeln!(asm, "    mov  ax, [__tmp64_b+{k}]\n    or   [__tmp64_a+{k}], ax").unwrap();
-                }
+                writeln!(asm, "    call __rt_or64").unwrap();
                 emit_push_tmp64_a(asm);
                 val_stack.push(ValType::I64);
             }
@@ -2331,9 +2610,7 @@ fn emit_function(
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 pop_ty(&mut val_stack, ValType::I64, func_idx)?;
                 emit_pop_tmp64_b_a(asm);
-                for k in [0usize, 2, 4, 6] {
-                    writeln!(asm, "    mov  ax, [__tmp64_b+{k}]\n    xor  [__tmp64_a+{k}], ax").unwrap();
-                }
+                writeln!(asm, "    call __rt_xor64").unwrap();
                 emit_push_tmp64_a(asm);
                 val_stack.push(ValType::I64);
             }

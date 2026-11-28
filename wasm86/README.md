@@ -22,8 +22,10 @@ fn main() {
 ```
 
 The `wasm86-sdk` crate provides the entry point, `println!`, and wrappers for:
-- **DOS / BIOS:** file I/O, keyboard, video (text and MCGA/VGA mode `13h`), PC speaker, I/O ports, far conventional memory, and `Fix16` / Q4_0 / Q8_0 math.
+- **DOS / BIOS:** file I/O, keyboard, video (text and MCGA/VGA mode `13h` / `11h`), PC speaker, I/O ports, far conventional memory, and `Fix16` / Q4_0 / Q8_0 math.
 - **ELKS Linux-8086 (`wasm86_sdk::elks`):** `INT 80h` POSIX files, `termios` raw TTY, `select()`, `gettimeofday()`, `argc`/`argv`/`getenv()`, `fmemalloc` far RAM segments, and BSD TCP sockets (`AF_INET`, `SOCK_STREAM`).
+- **8086 Assembly Crypto Intrinsics (`wasm86_sdk::crypto`):** `sha256_compress`, `chacha20_block`, and `x25519_gf_mul` (shared across DOS and ELKS; **8.56× faster** on 8086 than pure-WASM crypto loops).
+- **Portable `#![no_std]` I/O & Graphics (`wasm86_sdk::io`, `wasm86_sdk::gfx`):** zero-dep `embedded-io`-style `Read`/`Write` traits (implemented on ELKS `TcpStream`, `ElksFd`, and DOS `File`) plus `DrawTarget` 2D primitives & 5×7 bitmap font for MCGA Mode `13h` (320×200×256) and Mode `11h` (640×480 mono).
 
 ## Getting started
 
@@ -101,9 +103,10 @@ static HEAP: wasm86_sdk::heap::BumpHeap<{ 16 * 1024 }> = wasm86_sdk::heap::BumpH
 suits programs that allocate up front.
 
 **Build a DOS MZ `.EXE` past the 64 KB `.COM` limit**: use an `.exe` output
-path (`wasm86 . -o APP.EXE`) or pass `--format exe`. The `.EXE` layout puts
-compiled code (up to 64 KB), initialized WASM data (up to 64 KB), and the 8 KB
-hardware stack in separate segments, so data-heavy programs easily exceed 64 KB.
+path (`wasm86 . -o APP.EXE`) or pass `--format exe`. Small programs (`<= 64 KB`
+code) emit a zero-relocation separate-code/data/stack `.EXE`; larger programs
+automatically upgrade to **multi-segment DOS MZ `.EXE`** (`2..=8` code segments
+up to **512 KB** of 8086 code using standard DOS MZ header segment relocations).
 
 **Build an ELKS Linux-8086 executable**: pass `--format elks` (or use a `.elks`
 output extension, e.g. `wasm86 --format elks examples/elks_hello -o rhello`).
@@ -113,15 +116,22 @@ binary (`CS` code, `DS = SS` data + 8 KB stack + syscall bounce buffer, `ES` =
 upgrade to multi-segment far-call code: **ELKS medium-model `a.out`** (64-byte
 header, 2 code segments up to 128 KB) or **ELKS OS/2 `NE`** (3–4 code segments
 up to 256 KB, matching ELKS `MAX_SEGS = 5`), using ELKS's native `INT 80h`
-POSIX/socket ABI via `wasm86_sdk::elks`.
+POSIX/socket ABI via `wasm86_sdk::elks`. Pass `--no-mem-bounds` when you want
+smaller/faster 8086 code (real-mode `ES` still confines every memory access
+inside the 64 KB linear segment).
+
+**Build and run in one command (`wasm86 run`)**:
+
+```sh
+wasm86 run examples/hello                           # DOS .COM via tools/dosemu.py
+wasm86 run --format elks examples/elks_hello        # ELKS a.out via tools/elks-emu.py
+```
 
 **Investigate a suspected miscompile**: rebuild with `--no-peephole`. If the
 program then behaves, the optimizer is at fault; otherwise reduce the program
-and compare `-S` output. `tools/dosemu.py` runs a `.COM` or `.EXE` under
-[Unicorn](https://www.unicorn-engine.org/) with just enough DOS and BIOS to
-trace it (`--trace`), estimate 8088 clock cycles per address (`--profile`), save the
-mode `13h` screen (`--vram-png`), or feed it keys (`--keys`, `--scan`) and a
-command line.
+and compare `-S` output. `tools/dosemu.py` (DOS `.COM`/`.EXE`) and
+`tools/elks-emu.py` (ELKS `a.out`, medium `a.out`, and OS/2 `NE`) run binaries
+under [Unicorn](https://www.unicorn-engine.org/) off-hardware.
 
 **Use a specific tool**: set `NASM`, `CARGO` or `RUSTC`.
 
@@ -160,6 +170,8 @@ about 0.5 frames per second on an 8 MHz 8086.
 | `raycast` | Wolf3D-style textured MCGA Mode `13h` `Fix16` DDA raycaster with 4 procedural wall textures, distance/side shading, mini-map, and PC speaker feedback |
 | `mandel` | Interactive progressive MCGA Mode `13h` Mandelbrot & Julia fractal explorer in `Fix16` with 4 color palettes, 70 Hz palette cycling, zoom/pan, and bookmarks |
 | `elks_hello` | Native ELKS Linux-8086 (`--format elks`) demo exercising `argc`/`argv`/`getenv`, POSIX file I/O, `fmemalloc` far RAM, `gettimeofday`, and BSD TCP sockets |
+| `elks_gpt` | Native ELKS Linux-8086 (`/bin/gpt`) port of the Q4_0/Q8_0 BPE-256 Mini-GPT Transformer using hardware-accelerated 8086 LUT matmul kernels (`far::q4_matmul`/`q8_matmul`) and ELKS `fmemalloc` |
+| `gfx_demo` | MCGA Mode `13h` (320×200×256) demo exercising `wasm86_sdk::gfx` (`DrawTarget`, lines, rectangles, circles, and built-in 5×7 ASCII bitmap font) |
 | `selftest` | Hashes of integer operations, compared with a native run by the test suite |
 
 ```sh

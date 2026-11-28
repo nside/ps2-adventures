@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
-ps2-mcp: MCP server for the MON25 monitor (PS/2 Model 25 or 86Box)
+ps2-mcp: MCP server for the MON25 monitor and ELKS Linux-8086 (PS/2 Model 25 or 86Box)
 
 usage: ps2-mcp [--target emulator|hardware] [--port PATH] [options]
 
@@ -22,7 +22,9 @@ usage: ps2-mcp [--target emulator|hardware] [--port PATH] [options]
   --port PATH            serial device or pty
   --baud N               default 115200 (match the MON25 /n divisor)
   --tx-gap-us N          pause after each byte sent (emulator default 2000)
-  --allow-raw-disk       enable ps2_write_sectors
+  --elks-addr HOST:PORT  default ELKS Telnet endpoint (default 127.0.0.1:2323)
+  --elks-user USER       default ELKS login user (default root)
+  --allow-raw-disk       enable ps2_write_sectors and raw /dev/hda* access in elks_transfer
   --allow-system-files   let ps2_put_file replace COMMAND.COM, CONFIG.SYS, ...
   --log PATH             log of state-changing calls (default logs/ps2-mcp.log)
   --backup-dir PATH      where disk images live (default backup)
@@ -37,6 +39,8 @@ pub struct Config {
     pub allow_system_files: bool,
     pub log: PathBuf,
     pub backup_dir: PathBuf,
+    pub elks_addr: String,
+    pub elks_user: String,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -45,6 +49,8 @@ fn parse_args() -> Result<Config, String> {
     let mut port = None;
     let mut baud = 115_200u32;
     let mut tx_gap = None;
+    let mut elks_addr = None;
+    let mut elks_user = None;
     let mut cfg = Config {
         emulator: true,
         port: String::new(),
@@ -54,6 +60,8 @@ fn parse_args() -> Result<Config, String> {
         allow_system_files: false,
         log: PathBuf::from("logs/ps2-mcp.log"),
         backup_dir: PathBuf::from("backup"),
+        elks_addr: ps2_link::elks::DEFAULT_ELKS_ADDR.to_string(),
+        elks_user: ps2_link::elks::DEFAULT_ELKS_USER.to_string(),
     };
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -70,6 +78,8 @@ fn parse_args() -> Result<Config, String> {
                         .map_err(|_| "--tx-gap-us: not a number".to_string())?,
                 )
             }
+            "--elks-addr" => elks_addr = Some(value("--elks-addr")?),
+            "--elks-user" => elks_user = Some(value("--elks-user")?),
             "--allow-raw-disk" => cfg.allow_raw_disk = true,
             "--allow-system-files" => cfg.allow_system_files = true,
             "--log" => cfg.log = PathBuf::from(value("--log")?),
@@ -90,26 +100,39 @@ fn parse_args() -> Result<Config, String> {
         None if cfg.emulator => "build/emu/com1".to_string(),
         None => return Err("--target hardware needs --port PATH or $PS2_PORT".to_string()),
     };
+    if let Some(addr) = elks_addr.or_else(|| std::env::var("PS2_ELKS_ADDR").ok()) {
+        cfg.elks_addr = addr;
+    }
+    if let Some(user) = elks_user.or_else(|| std::env::var("PS2_ELKS_USER").ok()) {
+        cfg.elks_user = user;
+    }
     Ok(cfg)
 }
 
 const INSTRUCTIONS: &str = "\
-These tools operate an IBM PS/2 Model 25 (8086 at 8 MHz, 640 KB, MCGA, PC-DOS 3.30) \
-over a serial link, through a small resident monitor called MON25. The target may be \
-the real machine or the 86Box emulator; ps2_status says which.
+These tools operate an IBM PS/2 Model 25 (8086 at 8 MHz, 640 KB, MCGA) in two modes: \
+PC-DOS 3.30 over a serial link through the resident MON25 monitor (`ps2_*` tools), and \
+ELKS Linux-8086 over Telnet/TCP through `ps2-slip -L 2323:23` (`elks_*` tools). The target \
+may be the real machine or the 86Box emulator; ps2_status says which.
 
-Typical loop: ps2_run_program with NASM source (BITS 16, CPU 8086, ORG 0x100) to \
+DOS loop: ps2_run_program with NASM source (BITS 16, CPU 8086, ORG 0x100) to \
 assemble, upload and run a .COM file; ps2_read_screen to see the result; ps2_type to \
 answer prompts; ps2_abort_program if it hangs.
 
+ELKS loop: elks_connect (default 127.0.0.1:2323, user root) once ELKS is booted with \
+ps2-slip forwarding port 23; elks_status for kernel/RAM/network state; elks_exec to run \
+shell commands with exact exit codes; elks_transfer to read or write files safely.
+
 Things to know:
-- The link carries about 11 KB/s. Reads of a few KB are instant; a 320x200 screenshot \
-takes about 6 seconds.
+- The DOS serial link carries about 11 KB/s. Reads of a few KB are instant; a 320x200 \
+screenshot takes about 6 seconds.
 - ps2_run_command types at the DOS prompt, so it needs DOS to be waiting for input.
 - Addresses are real-mode SEG:OFF in hex, for example B800:0000.
 - A program that hangs with interrupts disabled, or crashes the machine, cuts the link. \
 Tools then fail with error link_down and a person has to restart the machine.
-- MON25 owns COM1. Programs that use COM1 themselves will not work while it is resident.";
+- MON25 owns COM1 while DOS is running; ps2-slip owns COM1 while ELKS is running.
+- elks_transfer refuses raw block/memory devices (/dev/hda*, /dev/fd*, etc.) unless \
+started with --allow-raw-disk.";
 
 fn main() {
     let cfg = match parse_args() {
@@ -198,4 +221,35 @@ fn handle(server: &mut tools::Server, msg: &Value) -> Option<Value> {
         }
     };
     id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonrpc_tools_list_exposes_22_tools() {
+        let cfg = Config {
+            emulator: true,
+            port: "/nonexistent/port".into(),
+            baud: 115_200,
+            tx_gap_us: 0,
+            allow_raw_disk: false,
+            allow_system_files: false,
+            log: std::env::temp_dir().join("ps2-mcp-main-test.log"),
+            backup_dir: "/nonexistent/backup".into(),
+            elks_addr: ps2_link::elks::DEFAULT_ELKS_ADDR.to_string(),
+            elks_user: ps2_link::elks::DEFAULT_ELKS_USER.to_string(),
+        };
+        let mut server = tools::Server::new(cfg);
+
+        let init = handle(&mut server, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+            .expect("initialize reply");
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("ELKS"));
+
+        let list = handle(&mut server, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .expect("tools/list reply");
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 22);
+    }
 }

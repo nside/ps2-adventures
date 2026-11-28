@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "ssh86"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "100% on-device Intel 8086 SSH-2 client for ELKS Linux-8086 (curve25519-sha256, ssh-ed25519, chacha20-poly1305@openssh.com)"
+repository = "https://github.com/nside/ps2-adventures"
+keywords = ["8086", "elks", "ssh", "ed25519", "no-std"]
+categories = ["command-line-utilities", "network-programming", "no-std"]
+publish = false
+
+[lib]
+name = "ssh86"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ssh86"
+path = "src/main.rs"
+
+[package.metadata.wasm86]
+stack-size = 12288
+
+[dependencies]
+tls86 = { path = "../tls86", features = ["asm-crypto"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm86-sdk = { path = "../../wasm86/sdk" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
