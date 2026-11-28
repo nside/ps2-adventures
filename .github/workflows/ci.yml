@@ -20,10 +20,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Install NASM and Unicorn
+      - name: Install NASM, libudev, and Unicorn
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm libudev-dev pkg-config
           python3 -m pip install --user unicorn
       - name: Verify IMGBOOT v2 (8 Unicorn 8086 test suites)
         run: |
@@ -78,7 +78,17 @@ jobs:
           wasm86/target/release/wasm86 --format elks wasm86/examples/elks_gpt -o build/elks/gpt
       - name: Run live 16-bit 8086 Unicorn ELKS suites
         run: |
-          python3 scripts/test_web86_elks.py
-          python3 scripts/test_chat86_elks.py
-          python3 scripts/test_ssh86_elks.py
-          python3 wasm86/tools/elks-emu.py --stats build/elks/gpt -- -n 16 -t 7 -s 42
+          python3 scripts/test_web86_elks.py > /tmp/web86.log 2>&1 & p1=$!
+          python3 scripts/test_chat86_elks.py > /tmp/chat86.log 2>&1 & p2=$!
+          python3 scripts/test_ssh86_elks.py > /tmp/ssh86.log 2>&1 & p3=$!
+          python3 wasm86/tools/elks-emu.py --stats build/elks/gpt -- -n 16 -t 7 -s 42 > /tmp/gpt.log 2>&1 & p4=$!
+          rc=0
+          wait $p1 || rc=1
+          wait $p2 || rc=1
+          wait $p3 || rc=1
+          wait $p4 || rc=1
+          echo "=== elks_gpt ==="; cat /tmp/gpt.log
+          echo "=== web86 ==="; cat /tmp/web86.log
+          echo "=== chat86 ==="; cat /tmp/chat86.log
+          echo "=== ssh86 ==="; cat /tmp/ssh86.log
+          exit $rc
