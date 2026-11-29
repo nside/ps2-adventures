@@ -40,6 +40,7 @@ ORG 0x0100
 ; Layout inside 4 KB resident segment (res_seg:0000..0FFF)
 RES_EXTENTS_OFF  equ 0x0600     ; 256 * 6 = 1,536 bytes (0x0600..0x0BFF)
 RES_BOUNCE_OFF   equ 0x0C00     ; 512-byte DMA-safe bounce buffer (0x0C00..0x0DFF)
+RES_STACK_TOP    equ 0x1000     ; 512-byte private stack (0x0E00..0x0FFF) for INT 13h R/W
 MAX_EXTENTS      equ 256
 SEC_SIZE         equ 512
 
@@ -1792,27 +1793,66 @@ teardown_and_boot:
     mov  word [es:0x1B*4], R_OFF(r_iret_stub)
     mov  [es:0x1B*4 + 2], bp
 
-    ; Restore IBM PS/2 ROM vectors if hooked in low RAM (< 0xC000)
-    cmp  word [es:0x08*4 + 2], 0xC000
-    jae  .keep_08
-    mov  word [es:0x08*4],     ROM_INT08_OFF
-    mov  word [es:0x08*4 + 2], ROM_SEG
-.keep_08:
-    cmp  word [es:0x09*4 + 2], 0xC000
-    jae  .keep_09
-    mov  word [es:0x09*4],     ROM_INT09_OFF
-    mov  word [es:0x09*4 + 2], ROM_SEG
-.keep_09:
-    cmp  word [es:0x10*4 + 2], 0xC000
-    jae  .keep_10
-    mov  word [es:0x10*4],     ROM_INT10_OFF
-    mov  word [es:0x10*4 + 2], ROM_SEG
-.keep_10:
-    cmp  word [es:0x16*4 + 2], 0xC000
-    jae  .keep_16
-    mov  word [es:0x16*4],     ROM_INT16_OFF
-    mov  word [es:0x16*4 + 2], ROM_SEG
-.keep_16:
+    ; Restore hardware IRQ & BIOS vectors hooked in low RAM (< 0xC000) by
+    ; PC-DOS 3.30 STACKS (INT 08h..0Fh, notably fixed-disk IRQ5 INT 0Dh and
+    ; INT 15h on IBM PS/2 Model 25!), SideKick, KEYB, ANSI.SYS, or MON25.
+    ; When the standard IBM ROM vector table at F000:FEF3 is present
+    ; ([F000:FEF3] == 0xFEA5), read each vector's offset directly from ROM;
+    ; otherwise fall back to the confirmed IBM PS/2 Model 25 ROM offsets.
+    push ds
+    mov  ax, ROM_SEG
+    mov  ds, ax
+    xor  dx, dx                 ; DL = 1 if F000:FEF3 table is valid
+    cmp  word [0xFEF3], ROM_INT08_OFF
+    jne  .no_rom_tbl
+    mov  dl, 1
+.no_rom_tbl:
+    pop  ds                     ; DS = CS (transient .COM data)
+
+    mov  si, rom_restore_tbl
+.restore_lp:
+    mov  al, [si]               ; AL = interrupt number (0 = end)
+    test al, al
+    jz   .restore_done
+    mov  bx, [si + 1]           ; BX = fallback PS/2 Model 25 ROM offset
+    add  si, 3
+
+    ; For INT 0Dh (fixed-disk IRQ5), only restore into F000: when the HDD
+    ; INT 13h itself lives in F000: (avoid clobbering an external C800: HDD).
+    cmp  al, 0x0D
+    jne  .chk_low
+    cmp  word [rom_int13_seg], ROM_SEG
+    jne  .restore_lp
+
+.chk_low:
+    xor  ah, ah
+    mov  di, ax
+    shl  di, 1
+    shl  di, 1                  ; DI = vec * 4 (offset in IVT at ES=0000)
+    cmp  word [es:di + 2], 0xC000
+    jae  .restore_lp            ; already points into ROM / option ROM
+
+    ; If F000:FEF3 table is valid, load exact motherboard ROM offset
+    test dl, dl
+    jz   .write_vec
+    push ax
+    sub  al, 8                  ; index = vec - 8
+    shl  al, 1                  ; byte offset = (vec - 8) * 2
+    mov  bx, ax
+    push ds
+    mov  ax, ROM_SEG
+    mov  ds, ax
+    mov  bx, [0xFEF3 + bx]      ; read ROM offset from F000:FEF3 table
+    pop  ds
+    pop  ax
+    test bx, bx                 ; never install a 0000 offset
+    jz   .restore_lp
+
+.write_vec:
+    mov  [es:di], bx
+    mov  word [es:di + 2], ROM_SEG
+    jmp  short .restore_lp
+.restore_done:
 
     ; Point INT 1Eh (Diskette Parameter Table) to res_seg:r_dpt
     mov  word [es:0x1E*4], R_OFF(r_dpt)
@@ -2882,6 +2922,41 @@ str_cfg_default: db "DEFAULT", 0
 str_cfg_timeout: db "TIMEOUT", 0
 str_kw_exit:    db "EXIT", 0
 
+; Hardware IRQ & BIOS service vectors to restore from F000:FEF3 (or Model 25
+; ROM fallback) whenever hooked in low RAM (< 0xC000) by DOS STACKS / TSRs.
+rom_restore_tbl:
+    db 0x08
+    dw ROM_INT08_OFF            ; F000:FEA5 (IRQ0 timer)
+    db 0x09
+    dw ROM_INT09_OFF            ; F000:E987 (IRQ1 keyboard)
+    db 0x0A
+    dw 0x104C                   ; F000:104C (IRQ2)
+    db 0x0B
+    dw 0x104C                   ; F000:104C (IRQ3 COM2)
+    db 0x0D
+    dw 0xF607                   ; F000:F607 (IRQ5 fixed disk)
+    db 0x0E
+    dw 0xEF57                   ; F000:EF57 (IRQ6 floppy)
+    db 0x0F
+    dw 0x104C                   ; F000:104C (IRQ7 LPT1)
+    db 0x10
+    dw ROM_INT10_OFF            ; F000:F065 (BIOS video)
+    db 0x11
+    dw 0xF84D                   ; F000:F84D (BIOS equipment)
+    db 0x12
+    dw 0xF841                   ; F000:F841 (BIOS memory size)
+    db 0x14
+    dw 0xE739                   ; F000:E739 (BIOS serial)
+    db 0x15
+    dw 0xF859                   ; F000:F859 (BIOS misc / INT 0Dh POST)
+    db 0x16
+    dw ROM_INT16_OFF            ; F000:E82E (BIOS keyboard)
+    db 0x17
+    dw 0xEFD2                   ; F000:EFD2 (BIOS printer)
+    db 0x1A
+    dw 0xFE6E                   ; F000:FE6E (BIOS time of day)
+    db 0x00
+
 msg_banner:
     db "IMGBOOT 2.0 - DOS HDD-Backed Floppy Chainloader", 13, 10, "$"
 msg_usage:
@@ -2988,6 +3063,9 @@ r_v_type:       db 4            ; +0x14  CMOS drive type (1/2/3/4/6)
 r_flag_ro:      db 0            ; +0x15  1 = virtual A: read-only (/RO)
 r_flag_lock:    db 0            ; +0x16  1 = physical HDD 80h locked (/LOCK)
 r_last_stat:    db 0            ; +0x17  last INT 13h status for DL=00h
+r_save_ss:      dw 0            ; +0x18  caller SS during private-stack R/W
+r_save_sp:      dw 0            ; +0x1A  caller SP during private-stack R/W
+r_save_bp:      dw 0            ; +0x1C  caller BP during private-stack R/W
 
 ; Standard 11-byte IBM Diskette Base Parameter Table (returned by AH=08h/17h/18h)
 r_dpt:
@@ -3168,6 +3246,18 @@ r_fn_rw:
     jmp  near r_finish_status
 
 .start_rw:
+    ; Switch to private 512-byte EBDA stack (res_seg:0x0E00..0x0FFF) so IMGBOOT
+    ; + ROM INT 13h + IRQ5/INT 15h use only 8 bytes on the caller's stack
+    ; (prevents ELKS 512-byte per-task KSTACK overflows on real hardware!).
+    cli
+    mov  [cs:R_OFF(r_save_ss)], ss
+    mov  [cs:R_OFF(r_save_sp)], sp
+    mov  [cs:R_OFF(r_save_bp)], bp
+    mov  bp, cs
+    mov  ss, bp
+    mov  sp, RES_STACK_TOP
+    mov  bp, sp                 ; BP = RES_STACK_TOP on private stack
+    sti
     push bx
     push cx
     push dx
@@ -3343,6 +3433,12 @@ r_fn_rw:
     pop  dx
     pop  cx
     pop  bx
+    ; Restore caller SS:SP and BP (for r_finish_status [bp+6] FLAGS & IRET)
+    cli
+    mov  ss, [cs:R_OFF(r_save_ss)]
+    mov  sp, [cs:R_OFF(r_save_sp)]
+    mov  bp, [cs:R_OFF(r_save_bp)]
+    sti
     jmp  short r_finish_status
 
 ; ---- Common exit: save AH -> r_last_stat & BDA 0040:0041, set CF if AH!=0 ----

@@ -597,6 +597,7 @@ def run_imgboot(
     extra_files: dict[str, bytes] | None = None,
     keys: list[tuple[int, int]] | None = None,
     tick_on_poll: int = 0,
+    populate_rom_table: bool = False,
 ) -> RunResult:
     disk_buf = bytearray(hdd.data)  # mutable per-run copy
     dos_files = dict(hdd.files)
@@ -629,6 +630,15 @@ def run_imgboot(
     uc.mem_write(phys(ROM_SEG, ROM_INT13_OFF), bytes([0xCD, TRAP_ROM_INT13, 0xCF]))
     for rom_off in (ROM_INT08_OFF, ROM_INT09_OFF, ROM_INT10_OFF, ROM_INT16_OFF, ROM_IRET_OFF):
         uc.mem_write(phys(ROM_SEG, rom_off), bytes([0xCF]))  # IRET
+    if populate_rom_table:
+        # Populate standard IBM ROM vector table at F000:FEF3 (INT 08h..1Ah)
+        # Use distinct offset 0xF609 for INT 0Dh to prove live ROM table lookup!
+        rom_tbl = [
+            ROM_INT08_OFF, ROM_INT09_OFF, 0x104C, 0x104C, 0x104C, 0xF609, 0xEF57, 0x104C,
+            ROM_INT10_OFF, 0xF84D, 0xF841, ROM_INT13_OFF, 0xE739, 0xF859, ROM_INT16_OFF,
+            0xEFD2, 0x0000, 0xE6F2, 0xFE6E,
+        ]
+        uc.mem_write(phys(ROM_SEG, 0xFEF3), struct.pack(f"<{len(rom_tbl)}H", *rom_tbl))
 
     # 3. Populate fake DOS/TSR low-RAM hooks (simulating IBMBIO + VFD25 + MON25!)
     #    INT 08/09/0C/1B/1C -> low-RAM TSR at 0200:0100
@@ -645,6 +655,9 @@ def run_imgboot(
 
     for vec in (0x08, 0x09, 0x0C, 0x1B, 0x1C):
         write_ivt(vec, 0x0200, 0x0100)
+    # Simulate PC-DOS 3.30 STACKS=9,128 hooking IRQs 2/3/5/6/7 and INT 15h in IBMBIO
+    for vec in (0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x15):
+        write_ivt(vec, 0x0070, 0x0400)
     write_ivt(0x10, 0x0200, 0x0110)
     write_ivt(0x16, 0x0200, 0x0120)
     write_ivt(0x13, 0x0300, 0x0112)   # Low-RAM VFD25/IBMBIO hook!
@@ -1060,7 +1073,13 @@ def main() -> None:
 
     assert ivt(0x08) == (ROM_SEG, ROM_INT08_OFF)
     assert ivt(0x09) == (ROM_SEG, ROM_INT09_OFF)
+    assert ivt(0x0A) == (ROM_SEG, 0x104C)
+    assert ivt(0x0B) == (ROM_SEG, 0x104C)
+    assert ivt(0x0D) == (ROM_SEG, 0xF607)
+    assert ivt(0x0E) == (ROM_SEG, 0xEF57)
+    assert ivt(0x0F) == (ROM_SEG, 0x104C)
     assert ivt(0x10) == (ROM_SEG, ROM_INT10_OFF)
+    assert ivt(0x15) == (ROM_SEG, 0xF859)
     assert ivt(0x16) == (ROM_SEG, ROM_INT16_OFF)
     assert ivt(0x13)[0] == 0x9F00
     assert ivt(0x1C)[0] == 0x9F00
@@ -1126,9 +1145,14 @@ def main() -> None:
 
     print("PASS 4: Full chainload + /LOCK (EBDA 636 KB, IVT/COM1/PIC cleanup, fragmented & 64 KB-wrap reads, A: write-back, HDD /LOCK)")
 
-    # ---- Test 5: Full chainload with /RO /LOCK (virtual A: write rejected!) ----
-    res_ro = run_imgboot(com_bytes, r"C:\ELKS\TEST.IMG /RO /LOCK", hdd16)
+    # ---- Test 5: Full chainload with /RO /LOCK (virtual A: write rejected + F000:FEF3 ROM table!) ----
+    res_ro = run_imgboot(com_bytes, r"C:\ELKS\TEST.IMG /RO /LOCK", hdd16, populate_rom_table=True)
     assert res_ro.guest_completed
+    def ivt_ro(v: int) -> tuple[int, int]:
+        off, seg = struct.unpack("<HH", bytes(res_ro.uc.mem_read(v * 4, 4)))
+        return seg, off
+    assert ivt_ro(0x0D) == (ROM_SEG, 0xF609), f"F000:FEF3 lookup failed for INT 0Dh: {ivt_ro(0x0D)}"
+    assert ivt_ro(0x15) == (ROM_SEG, 0xF859), f"F000:FEF3 lookup failed for INT 15h: {ivt_ro(0x15)}"
     r_ro = bytes(res_ro.uc.mem_read(GUEST_RES_ADDR, 0x38))
     cf_w, ax_w = struct.unpack_from("<hH", r_ro, 0x22)
     cf_st, ax_st = struct.unpack_from("<hH", r_ro, 0x26)
